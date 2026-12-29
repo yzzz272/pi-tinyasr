@@ -1,0 +1,21 @@
+[package]
+name = "pi-tinyasr-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "pi-tinyasr-runner"
+path = "src/main.rs"
+
+[dependencies]
+tinyasr = { path = "vendor/tinyasr", features = ["std"] }
+cpal = "0.15"
+rubato = "0.16"
+flate2 = "1"
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"
