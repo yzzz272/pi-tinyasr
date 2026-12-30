@@ -11,7 +11,7 @@ const destination = runnerFile();
 if (!destination) throw new Error(`Unsupported build target: ${process.platform}/${process.arch}`);
 
 process.chdir(fileURLToPath(new URL('..', import.meta.url)));
-const run = (command, args) => execFileSync(command, args, { stdio: 'inherit' });
+const run = (command, args, options) => execFileSync(command, args, { stdio: 'inherit', ...options });
 
 const vadPath = 'runner/assets/silero_vad.onnx.gz';
 const expectedVadHash = '4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13';
@@ -25,11 +25,18 @@ if (!existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== revision) {
   mkdirSync(dirname(vendor), { recursive: true });
   const temp = mkdtempSync(join(dirname(vendor), 'build.'));
   try {
-    const git = (...args) => run('git', ['-C', temp, ...args]);
-    git('init', '-q');
-    git('remote', 'add', 'origin', 'https://github.com/dkaraush/tinyasr.git');
-    git('fetch', '--filter=blob:none', '--depth=1', 'origin', revision);
-    git('checkout', '-q', revision, '--', 'Cargo.toml', 'LICENSE', 'src');
+    const git = (args, options) => run('git', ['-C', temp, ...args], options);
+    const sources = ['Cargo.toml', 'LICENSE', 'src'];
+    git(['init', '-q']);
+    git(['remote', 'add', 'origin', 'https://github.com/dkaraush/tinyasr.git']);
+    git(['fetch', '--filter=blob:none', '--depth=1', 'origin', revision]);
+    // Fetch the selected blobs in one request instead of relying on checkout's lazy fetch.
+    const blobs = git(['ls-tree', '-r', '--object-only', revision, '--', ...sources], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    git(['-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '--no-tags', '--no-write-fetch-head',
+      '--filter=blob:none', '--stdin', 'origin'], { input: blobs, stdio: ['pipe', 'inherit', 'inherit'] });
+    git(['checkout', '-q', revision, '--', ...sources]);
     rmSync(join(temp, '.git'), { recursive: true });
     writeFileSync(join(temp, 'revision'), revision + '\n');
     rmSync(vendor, { recursive: true, force: true });
