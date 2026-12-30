@@ -20,7 +20,7 @@ test -x "$work/package/bin/pi-tinyasr-runner"
 # Use a temporary Git index so each dist commit contains only the bundle.
 export GIT_INDEX_FILE="$work/index"
 git -C "$work/package" --git-dir="$git_dir" --work-tree=. add -f --all
-git -C "$work/package" --git-dir="$git_dir" --work-tree=. add --chmod=+x -- bin/pi-tinyasr-runner
+git -C "$work/package" --git-dir="$git_dir" --work-tree=. add --chmod=+x -- 'bin/pi-tinyasr-runner*'
 tree=$(git write-tree)
 
 set --

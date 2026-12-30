@@ -57,8 +57,7 @@ function showRecording(ctx: ExtensionContext, status: string, draft = '') {
   }));
 }
 
-export default function register(pi: ExtensionAPI): void {
-  const recorder = new Recorder();
+export default function register(pi: ExtensionAPI, recorder = new Recorder()): void {
   let busy = false;
   let shutdown = false;
   let download: AbortController | undefined;
@@ -66,6 +65,9 @@ export default function register(pi: ExtensionAPI): void {
 
   async function toggle(ctx: ExtensionContext) {
     if (recorder.active) return recorder.stop();
+    if (!recorder.supported) {
+      return ctx.ui.notify('此平台不支持语音输入（支持 macOS arm64、Windows x64、Linux x64）', 'warning');
+    }
     const config = await loadConfig();
     const entry = entryFor(config.lang);
     if (!entry || !await installed(entry)) {

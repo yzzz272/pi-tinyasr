@@ -1,9 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { runnerFile } from './platform.ts';
 import type { Mode } from './store.ts';
 
-const runnerPath = fileURLToPath(new URL('./bin/pi-tinyasr-runner', import.meta.url));
+const binary = runnerFile();
+const bundledRunner = binary ? { executable: fileURLToPath(new URL(binary, import.meta.url)) } : undefined;
+type RunnerCommand = { executable: string; args?: readonly string[] };
 type Phase = 'loading' | 'recording' | 'transcribing';
 type Meter = { ms: number; peak: number };
 type Poll = { sentAt: number; preview?: string };
@@ -36,23 +39,24 @@ export class Recorder {
   private job?: Job;
   private deadline?: NodeJS.Timeout;
   private pollTimer?: NodeJS.Timeout;
-  private readonly executable: string;
+  private readonly command?: RunnerCommand;
 
-  constructor(executable = runnerPath) {
-    this.executable = executable;
+  constructor(command: RunnerCommand | undefined = bundledRunner) {
+    this.command = command;
   }
 
+  get supported() { return !!this.command; }
   get active() { return !!this.job; }
   get loaded() { return !!this.child; }
 
   start(request: Request) {
-    if (this.job) return;
+    if (this.job || !this.command) return;
     if (this.lang !== request.lang) this.cancel();
     const job: Job = { request, phase: 'loading' };
     this.job = job;
     this.enter(job, 'loading', 30_000, () => this.fail('模型或麦克风启动超时'));
     if (this.child) this.send('start');
-    else this.launch(request);
+    else this.launch(this.command, request);
   }
 
   stop() {
@@ -72,8 +76,8 @@ export class Recorder {
     this.finish();
   }
 
-  private launch({ modelPath, lang }: Request) {
-    const child = spawn(this.executable, [modelPath, lang]);
+  private launch({ executable, args = [] }: RunnerCommand, { modelPath, lang }: Request) {
+    const child = spawn(executable, [...args, modelPath, lang], { windowsHide: true });
     this.child = child;
     this.lang = lang;
     child.stderr.resume();

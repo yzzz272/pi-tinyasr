@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { catalog } from "../catalog.ts";
+import { runnerFile } from "../platform.ts";
 
 test("Pi can load the packaged entry without a model or microphone", async t => {
   const dir = await mkdtemp(join(tmpdir(), "asr-loader-"));
@@ -16,6 +17,15 @@ test("Pi can load the packaged entry without a model or microphone", async t => 
   assert.ok(ext);
   assert.equal(ext.shortcuts.size, 1);
   assert.ok(ext.handlers.has("session_shutdown"));
+});
+
+test("selects only native runners that are shipped", () => {
+  assert.equal(runnerFile("darwin", "arm64"), "bin/pi-tinyasr-runner");
+  assert.equal(runnerFile("linux", "x64"), "bin/pi-tinyasr-runner-linux-x64");
+  assert.equal(runnerFile("win32", "x64"), "bin/pi-tinyasr-runner-win32-x64.exe");
+  for (const os of ["darwin", "linux", "win32"]) {
+    assert.equal(runnerFile(os, os === "darwin" ? "x64" : "arm64"), undefined);
+  }
 });
 
 test("the catalog has unique codes, pinned downloads and consistent shared packs", () => {

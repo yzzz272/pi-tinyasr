@@ -13,7 +13,21 @@ concurrency:
 jobs:
   build:
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: darwin-arm64
+            file: bin/pi-tinyasr-runner
+          - os: ubuntu-22.04
+            target: linux-x64
+            file: bin/pi-tinyasr-runner-linux-x64
+          - os: windows-2025
+            target: win32-x64
+            file: bin/pi-tinyasr-runner-win32-x64.exe
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -25,28 +39,67 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - name: Build and test on Apple Silicon
+      - name: Install ALSA build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev pkg-config
+      - name: Build and test
+        shell: bash
         run: |
           npm ci --ignore-scripts
           npm run check
           npm test
           npm run build
           npm run test:native
-      - name: Verify and package the distribution
-        run: |
-          sh scripts/package-dist.sh "$RUNNER_TEMP/pi-tinyasr-darwin-arm64.tgz"
+      - name: Run the native package without a microphone
+        run: node scripts/smoke-native.mjs
       # actions/upload-artifact v6
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: pi-tinyasr-darwin-arm64
-          path: ${{ runner.temp }}/pi-tinyasr-darwin-arm64.tgz
+          name: runner-${{ matrix.target }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      # actions/download-artifact v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: runner-*
+          merge-multiple: true
+          path: bin
+      - name: Verify and assemble the complete distribution
+        run: |
+          npm ci --ignore-scripts
+          sh scripts/package-dist.sh "$RUNNER_TEMP/pi-tinyasr.tgz"
+      # actions/upload-artifact v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: pi-tinyasr-dist
+          path: ${{ runner.temp }}/pi-tinyasr.tgz
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
           overwrite: true
 
   publish:
-    needs: build
+    needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -56,9 +109,8 @@ jobs:
       # actions/download-artifact v7
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
-          name: pi-tinyasr-darwin-arm64
+          name: pi-tinyasr-dist
           path: ${{ runner.temp }}
       - name: Publish installable dist branch
         run: |
-          sh scripts/publish-dist.sh \
-            "$RUNNER_TEMP/pi-tinyasr-darwin-arm64.tgz" "$GITHUB_SHA"
+          sh scripts/publish-dist.sh "$RUNNER_TEMP/pi-tinyasr.tgz" "$GITHUB_SHA"

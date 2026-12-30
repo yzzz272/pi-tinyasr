@@ -2,11 +2,19 @@
 
 **为 Pi 终端提供离线语音输入。** 录音时，编辑器上方显示可修正的实时预览；停止后，只把最终文字插入草稿，不会自动发送。按 `Esc` 则丢弃本次录音，不改动草稿。
 
-适用于 Apple Silicon Mac 上的 Pi 交互式终端。模型按需下载，语音识别不依赖 Python、后台服务或 Telegram 账号。
+适用于 macOS、Windows 和 Linux 上的 Pi 交互式终端。模型按需下载，语音识别不依赖 Python、后台服务或 Telegram 账号。
 
 ## 安装
 
-支持 Apple Silicon（原生 `arm64`），需要 Git、Pi 和 Node.js 22.19+（已验证 Pi 1.12.0）。
+需要 Git、Pi 和 Node.js 22.19+（已验证 Pi 1.12.0）。发布包包含以下原生运行器：
+
+| 平台 | 麦克风输入 |
+| --- | --- |
+| macOS arm64（Apple Silicon） | Core Audio，使用原生 arm64 Node.js |
+| Windows x64 | WASAPI，使用系统默认输入设备 |
+| Linux x64 | glibc 2.35+，需要 ALSA 运行库 `libasound.so.2` 和默认输入设备 |
+
+不支持 Intel Mac、Windows/Linux arm64 或 Alpine（musl）。
 
 ### 直接安装
 
@@ -18,14 +26,14 @@ pi install git:github.com/yzzz272/pi-tinyasr@dist
 
 ### 从源码试用
 
-在 `main` 源码目录用稳定版 Rust/Cargo 和 Xcode Command Line Tools（或完整 Xcode）构建：
+在 `main` 源码目录用稳定版 Rust/Cargo 构建。macOS 需 Xcode 或 Command Line Tools；Windows 需 MSVC C++ Build Tools；Linux 需 C 工具链、`pkg-config` 和 ALSA 开发包（Debian/Ubuntu 上为 `libasound2-dev`）。
 
 ```sh
 npm run build
 pi -e .
 ```
 
-首次构建需要联网获取固定版本的 TinyASR 源码及 Cargo 依赖，**不会下载语音模型**。已有可用的 `bin/pi-tinyasr-runner` 时可以跳过构建。`pi -e .` 仅在本次会话加载；要长期启用，请在项目目录运行 `pi install "$PWD"`，并保留该目录。更新已安装的版本后，在 Pi 里执行 `/reload`。
+首次构建需要联网获取固定版本的 TinyASR 源码及 Cargo 依赖，**不会下载语音模型**。已有当前平台的运行器时可以跳过构建。`pi -e .` 仅在本次会话加载；要长期启用，请在项目目录运行 `pi install "$PWD"`，并保留该目录。更新已安装的版本后，在 Pi 里执行 `/reload`。
 
 ## 使用
 
@@ -56,14 +64,14 @@ pi -e .
 ## 遇到问题
 
 - **按键没反应：** 先试 `/asr toggle`。如果没有 `/asr` 命令，用 `pi -e .` 在项目目录启动交互式 Pi。
-- **没采集到声音：** 检查 macOS「系统设置 → 隐私与安全性 → 麦克风」是否允许当前终端，并在录音时观察音量条。
+- **没采集到声音：** 确认系统默认输入设备正确，并在录音时观察音量条。macOS 和 Windows 还需允许终端或桌面应用访问麦克风；Linux 需确认 ALSA 的默认输入可用。
 - **最后几句没出现：** 用 `/asr status` 对比「计时」「采集」和「末词」。计时和采集接近、但末词明显更早，表示尾段没有转成文字，不等于录音提前停止。
 
 ## 开发与验证
 
 [Pi 扩展](index.ts)负责界面和编辑器插入，[Rust 运行器](https://github.com/yzzz272/pi-tinyasr/blob/main/runner/src/main.rs)负责采音和推理；两者通过标准输入输出交换 JSON Lines。
 
-`main` 更新后，[分发 workflow](https://github.com/yzzz272/pi-tinyasr/blob/main/.github/workflows/distribute.yml)在 Apple Silicon 上构建并测试，成功后更新 `dist`。分发包只包含运行所需文件，不包含开发依赖或语音模型。
+`main` 更新后，[分发 workflow](https://github.com/yzzz272/pi-tinyasr/blob/main/.github/workflows/distribute.yml)分别在三个平台上构建、运行测试，并用普通话模型与静音 PCM 验证原生运行器。全部通过才更新 `dist`。分发包不包含开发依赖或语音模型；CI 不会打开麦克风。
 
 首次运行 Rust 测试前，先执行 `npm run build` 准备上游源码。以下检查都不使用麦克风：
 

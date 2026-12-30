@@ -41,9 +41,8 @@ test('corrupt, oversized and interrupted downloads never replace an installed fi
   assert.deepEqual(await readdir(modelsDir()), [entry.file]);
 });
 
-// Only the fake executable is placed in the fixture. Never open the real device.
-const fakeRunner = `#!/usr/bin/env node
-const send = (event, text) => console.log(JSON.stringify({ event, text, meter: true,
+// A Node child simulates the runner, including on Windows. No device is opened.
+const fakeRunner = `const send = (event, text) => console.log(JSON.stringify({ event, text, meter: true,
   ms: 500, peak: 0.1, audioMs: 12500, wordEndMs: 3200, gain: 32 }));
 let polls = 0;
 let pending = false;
@@ -75,15 +74,24 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
 send('ready');
 `;
 
-test('Pi menu, shared model, live preview, final paste, process reuse and Esc', { timeout: 10000 }, async t => {
+test('Pi menu, shared model, live preview, final paste, process reuse and Esc', { timeout: 20000 }, async t => {
   const dir = await sandbox(t);
   const root = resolve(import.meta.dirname, '..');
-  for (const file of ['index.ts', 'recorder.ts', 'store.ts', 'catalog.ts']) {
+  for (const file of ['index.ts', 'recorder.ts', 'store.ts', 'catalog.ts', 'platform.ts']) {
     await copyFile(join(root, file), join(dir, file));
   }
-  await mkdir(join(dir, 'bin'));
-  await writeFile(join(dir, 'bin', 'pi-tinyasr-runner'), fakeRunner, { mode: 0o755 });
-  const { extensions, errors } = await discoverAndLoadExtensions([join(dir, 'index.ts')], dir, dir);
+  await writeFile(join(dir, 'runner.cjs'), fakeRunner);
+  const fixture = join(dir, 'fixture.ts');
+  await writeFile(fixture, `
+    import { fileURLToPath } from 'node:url';
+    import register from './index.ts';
+    import { Recorder } from './recorder.ts';
+    export default pi => register(pi, new Recorder({
+      executable: process.execPath,
+      args: [fileURLToPath(new URL('./runner.cjs', import.meta.url))],
+    }));
+  `);
+  const { extensions, errors } = await discoverAndLoadExtensions([fixture], dir, dir);
   assert.deepEqual(errors, []);
   const ext = extensions.find(item => item.commands.has('asr'))!;
   const command = ext.commands.get('asr')!;
