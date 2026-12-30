@@ -5,11 +5,11 @@ import { join } from 'node:path';
 import { catalog } from './catalog.ts';
 
 export type Entry = (typeof catalog)[number];
-export type Mode = 'eco' | 'balanced' | 'performance';
+export const MODES = ['eco', 'balanced', 'performance'] as const;
+export type Mode = (typeof MODES)[number];
 export type Config = { lang: string; mode: Mode };
 
 const DEFAULT_CONFIG: Config = { lang: '', mode: 'balanced' };
-const MODES: Mode[] = ['eco', 'balanced', 'performance'];
 
 export function baseDir(): string {
   return join(getAgentDir(), 'tinyasr');
@@ -44,6 +44,15 @@ export async function installed(entry: Entry): Promise<boolean> {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw err;
   }
+}
+
+export async function installedPacks(): Promise<Set<string>> {
+  const packs = new Map(catalog.map(entry => [entry.file, entry]));
+  const present = new Set<string>();
+  await Promise.all(Array.from(packs.values(), async entry => {
+    if (await installed(entry)) present.add(entry.file);
+  }));
+  return present;
 }
 
 export async function loadConfig(): Promise<Config> {

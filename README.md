@@ -1,45 +1,77 @@
 # pi-tinyasr
 
-Pi 终端里的离线语音输入，首版适用于 Apple Silicon Mac。录音结束后，TinyASR 在本机识别，文字插入当前编辑器，不自动发送。不需要 Python 推理环境、独立推理服务或 Telegram 账号。
+**为 Pi 终端提供离线语音输入。** 录音时，编辑器上方显示可修正的实时预览；停止后，只把最终文字插入草稿，不会自动发送。按 `Esc` 则丢弃本次录音，不改动草稿。
 
-## 从源码试用
+适用于 Apple Silicon Mac 上的 Pi 交互式终端。模型按需下载，语音识别不依赖 Python、后台服务或 Telegram 账号。
 
-需要原生 arm64 终端、Git、Node.js 22.18+、Pi、稳定版 Rust/Cargo 和 Xcode Command Line Tools（或完整 Xcode）。在项目根目录执行：
+## 快速开始
+
+需要原生 `arm64` 环境、Pi 和 Node.js 22.19+（已验证 Pi 1.12.0）。从源码构建还需要 Git、稳定版 Rust/Cargo 和 Xcode Command Line Tools（或完整 Xcode）。在项目目录运行：
 
 ```sh
 npm run build
 pi -e .
 ```
 
-首次构建会联网获取固定版本的 TinyASR 源码和 Cargo 依赖，不下载语言包。已经有 `bin/pi-tinyasr-runner` 时可跳过构建。`pi -e .` 只对本次会话生效；如需长期使用本地目录，执行 `pi install .`，不要移动或删除此目录。
+首次构建需要联网获取固定版本的 TinyASR 源码及 Cargo 依赖，**不会下载语音模型**。已有可用的 `bin/pi-tinyasr-runner` 时可以跳过构建。`pi -e .` 仅在本次会话加载；要长期启用，请在项目目录运行 `pi install "$PWD"`，并保留该目录。更新已安装的版本后，在 Pi 里执行 `/reload`。
 
-## 使用
+1. **选模型。** 在 Pi 里输入 `/asr`，选「语言」，例如「普通话（简体）」，确认下载。下载期间可按 `Esc` 取消。
+2. **开始说话。** 关闭菜单，按 `Ctrl+Alt+V`。等编辑器上方出现「录音」后说话。音量条反映麦克风输入，预览显示最近的一段文字。
+3. **结束或取消。** 再按 `Ctrl+Alt+V`，等最终稿插入编辑器后可继续修改。按 `Esc` 可取消录音或尚未完成的识别。单次录音最长 119 秒。
 
-1. 在 Pi 里输入 `/asr`，选择「语言」，选中所需的语言并确认下载。插件从 Hugging Face 下载到 Pi 用户目录下的 `tinyasr/models/`（默认 `~/.pi/agent/tinyasr/models/`），核对大小和 SHA-256 后才启用。下载期间可按 `Esc` 取消。
-2. 关闭菜单，按 `Ctrl+Alt+V`，等状态栏显示「录音」后说话。首次使用时，macOS 可能会提示终端请求麦克风权限。
-3. 再按一次结束录音并识别，或者按 `Esc` 取消。单次录音最长 119 秒。如果终端无法发送组合键，可以用 `/asr toggle` 开始和结束。
-4. `/asr status` 查看语言和运行器状态。`/asr` 的模式菜单可以选择节省内存（用完退出）、平衡（默认，识别后空闲 60 秒退出）或常驻（保留到本次会话结束）。三种模式在停止录音后都会释放麦克风。
+| 操作 | 用途 |
+| --- | --- |
+| `/asr` | 切换语言、下载或删除模型、调整内存模式 |
+| `/asr toggle` | 开始或停止录音；终端收不到组合键时可用 |
+| `/asr status` | 查看模型状态、数据目录和最近一次识别摘要 |
 
-删除语言包会同时影响使用该文件的其他语言或书写变体，删除前会显示确认提示。
+## 模型、内存与隐私
 
-普通话简体、繁体共用 `zh.tzf.gz`（37.25 MB），粤语使用独立的 `yue.tzf.gz`。每次只加载一个语言包、识别一种选定语言，不自动检测语言。语言和书写变体来自模型头，见 `catalog.ts`。多个 Pi 进程共享磁盘上的语言包，但不会共享进程内存。
+- **模型按需安装。** [语言目录](catalog.ts)包含 94 个语言及书写选项、37 个模型包。普通话简体和繁体共用 `zh.tzf.gz`（37.25 MB），粤语使用独立模型。一次只识别选定的语言，不自动检测语言。
+- **模型可跨会话复用。** 模型从 Hugging Face 下载，核对文件大小和 SHA-256 后才启用。默认保存在 `~/.pi/agent/tinyasr/models/`；以 `/asr status` 显示的目录为准。删除共享模型包会同时影响使用它的其他语言选项。
+- **识别在本机完成。** 录音音频只保留在内存中。扩展不会保存录音文件，也不会上传音频或识别文字。你主动发送草稿后，消息由 Pi 按当前会话配置处理。
 
-语音在本机处理，不向模型下载站发送录音或识别文本。提交编辑器内容后，文字会按当前 Pi 会话的设置发送给模型提供商。
+| 内存模式 | 一次识别结束后 |
+| --- | --- |
+| 节省内存 | 立即退出运行器，释放模型内存 |
+| 平衡（默认） | 保留模型 60 秒，方便连续口述 |
+| 常驻 | 模型保留到会话结束，或切换语言、模式等操作使运行器退出 |
+
+三种模式停止录音后都会释放麦克风；常驻的是模型，不是录音。
+
+## 遇到问题
+
+- **按键没反应：** 先试 `/asr toggle`。如果没有 `/asr` 命令，用 `pi -e .` 在项目目录启动交互式 Pi。
+- **没采集到声音：** 检查 macOS「系统设置 → 隐私与安全性 → 麦克风」是否允许当前终端，并在录音时观察音量条。
+- **最后几句没出现：** 用 `/asr status` 对比「计时」「采集」和「末词」。计时和采集接近、但末词明显更早，表示尾段没有转成文字，不等于录音提前停止。
 
 ## 开发与验证
+
+[Pi 扩展](index.ts)负责界面和编辑器插入，[Rust 运行器](runner/src/main.rs)负责采音和推理；两者通过标准输入输出交换 JSON Lines。实时预览不会被当成最终稿插入。
+
+首次运行 Rust 测试前，先执行 `npm run build` 准备上游源码。以下检查都不使用麦克风：
 
 ```sh
 npm ci --ignore-scripts
 npm run check
 npm test
-npm run build
 npm run test:native
+```
+
+`npm test` 使用 Pi 加载器和模拟运行器。要用真实普通话模型验证最终识别，可运行下面的静默测试。它需要 macOS 的 Tingting 语音和 Python 3 标准库，在临时目录合成语音，不播放声音，退出时清理文件：
+
+```sh
 sh scripts/smoke.sh /path/to/zh.tzf.gz
 ```
 
-`npm test` 使用 Pi 加载器和模拟运行器，不调用麦克风。最后一步是可选的静默集成测试，需要 macOS 的 Tingting 语音和 Python 3 标准库。脚本将固定的合成中文写入临时目录，测试原生推理并输出耗时、峰值内存；不会采集麦克风或播放声音，退出时清理合成文件。
+如果已有单声道、16 kHz、16-bit 小端裸 PCM 格式的普通话语音，可以验证实时预览：
+
+```sh
+TINYASR_SMOKE_MODEL=/path/to/zh.tzf.gz TINYASR_SMOKE_PCM=/path/to/test.pcm \
+  cargo test --release --locked --manifest-path runner/Cargo.toml live_preview_from_pcm -- --ignored --nocapture
+```
 
 ## 上游与许可证
 
-- [TinyASR 推理库](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84) 与[量化模型](https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models)：Apache-2.0，见 `licenses/TinyASR-Apache-2.0.txt`。
-- [Silero VAD](https://github.com/snakers4/silero-vad)：MIT，见 `licenses/Silero-VAD-MIT.txt`。`runner/assets/silero_vad.onnx.gz` 取自上述模型快照，构建时校验 SHA-256 并嵌入运行器。
+- [TinyASR 推理库](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84)与[量化模型](https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models)：[Apache-2.0](licenses/TinyASR-Apache-2.0.txt)。
+- [Silero VAD](https://github.com/snakers4/silero-vad)：[MIT](licenses/Silero-VAD-MIT.txt)。模型取自同一快照，构建时校验 SHA-256 后嵌入运行器。

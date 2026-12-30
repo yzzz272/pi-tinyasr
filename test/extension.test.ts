@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { discoverAndLoadExtensions, type ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
+import { visibleWidth } from '@earendil-works/pi-tui';
 import { baseDir, downloadModel, entryFor, installedPath, loadConfig, modelsDir } from '../store.ts';
 
 async function sandbox(t: TestContext) {
@@ -42,16 +43,39 @@ test('corrupt, oversized and interrupted downloads never replace an installed fi
 
 // Only the fake executable is placed in the fixture. Never open the real device.
 const fakeRunner = `#!/usr/bin/env node
-const send = (event, text) => console.log(JSON.stringify({ event, text }));
+const send = (event, text) => console.log(JSON.stringify({ event, text, meter: true,
+  ms: 500, peak: 0.1, audioMs: 12500, wordEndMs: 3200, gain: 32 }));
+let polls = 0;
+let pending = false;
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const { cmd } = JSON.parse(line);
-  if (cmd === 'start') send('recording');
-  if (cmd === 'stop') send('result', '你好' + process.pid);
+  if (cmd === 'start') {
+    polls = 0;
+    send('preview', '过期预览');
+    send('recording');
+  }
+  if (cmd === 'meter') {
+    if (pending) return send('error', 'overlapping meter polls');
+    const draft = ['你号', '你好', '', '旧'.repeat(80) + '最新内容'][polls++];
+    if (draft !== undefined) send('preview', draft);
+    if (polls === 1) {
+      // Real inference can take longer than a polling interval.
+      pending = true;
+      setTimeout(() => { pending = false; send('meter'); }, 750);
+    } else {
+      send('meter');
+    }
+  }
+  if (cmd === 'stop') {
+    send('preview', '过期预览');
+    send('meter');
+    send('result', '你好' + process.pid);
+  }
 });
 send('ready');
 `;
 
-test('Pi menu, shared model, editor paste, process reuse, Esc and shutdown', { timeout: 10000 }, async t => {
+test('Pi menu, shared model, live preview, final paste, process reuse and Esc', { timeout: 10000 }, async t => {
   const dir = await sandbox(t);
   const root = resolve(import.meta.dirname, '..');
   for (const file of ['index.ts', 'recorder.ts', 'store.ts', 'catalog.ts']) {
@@ -68,8 +92,23 @@ test('Pi menu, shared model, editor paste, process reuse, Esc and shutdown', { t
   const confirmations: string[] = [];
   const notices: string[] = [];
   let input: ((key: string) => unknown) | undefined;
+  const escape = () => input?.('\x1b');
   let editor = '原文';
   let recording = Promise.withResolvers<void>();
+  let widget: string[] | undefined;
+  let renderWidget: ((width: number) => string[]) | undefined;
+  const frames: string[][] = [];
+  let observeWidget: ((lines: string[]) => void) | undefined;
+  const nextWidget = (match: (lines: string[]) => boolean) => {
+    const next = Promise.withResolvers<string[]>();
+    observeWidget = lines => {
+      if (match(lines)) {
+        observeWidget = undefined;
+        next.resolve(lines);
+      }
+    };
+    return next.promise;
+  };
   let result = Promise.withResolvers<string>();
   const ctx = { mode: 'tui', ui: {
     select: async (_title: string, choices: string[]) => {
@@ -81,7 +120,14 @@ test('Pi menu, shared model, editor paste, process reuse, Esc and shutdown', { t
     },
     confirm: async (_title: string, msg: string) => { confirmations.push(msg); return true; },
     notify: (msg: string) => notices.push(msg),
-    setStatus: (_key: string, value?: string) => { if (value?.includes('录音')) recording.resolve(); },
+    setWidget: (_key: string, factory?: () => { render(width: number): string[] }) => {
+      renderWidget = factory?.().render;
+      widget = renderWidget?.(80);
+      if (!widget) return;
+      frames.push(widget);
+      if (widget[0].includes('录音')) recording.resolve();
+      observeWidget?.(widget);
+    },
     onTerminalInput: (cb: typeof input) => { input = cb; return () => { input = undefined; }; },
     pasteToEditor: (text: string) => { editor += text; result.resolve(text); },
   } } as unknown as ExtensionCommandContext;
@@ -109,14 +155,45 @@ test('Pi menu, shared model, editor paste, process reuse, Esc and shutdown', { t
       await shortcut.handler(ctx);
       return result.promise;
     };
-    const first = await dictate();
+    const firstPreview = () => nextWidget(([, draft]) => draft === '预览：你号');
+    const firstDraft = firstPreview();
+    await record();
+    const metered = await firstDraft;
+    assert.match(metered[0], /录音 0\.5 秒.*▰/);
+    assert.equal(metered[1], '预览：你号');
+    await nextWidget(([, draft]) => draft === '预览：你好');
+    await nextWidget(([line, draft]) => line.includes('录音') && !draft);
+    await nextWidget(([, draft]) => !!draft?.endsWith('最新内容'));
+    assert.match(renderWidget!(18)[1], /^预览：…旧*最新内容$/);
+    for (const width of [1, 5, 8, 18, 80]) {
+      assert.ok(renderWidget!(width).every(line => visibleWidth(line) <= width));
+    }
+    assert.equal(editor, '原文', 'preview never changes the editor');
+    await shortcut.handler(ctx);
+    const first = await result.promise;
     assert.match(first, /^你好\d+$/);
+    assert.equal(widget, undefined);
+    assert.ok(frames.some(lines => lines.length === 1 && lines[0] === '正在识别…'));
+    assert.ok(!frames.flat().some(line => line.includes('过期预览')));
+    assert.match(notices.at(-1)!, /尾段未识别到文字/);
+    await command.handler('status', ctx);
+    assert.match(notices.at(-1)!, /采集 12\.5 秒 · 末词 3\.2 秒.*增益 32\.0×/);
     assert.equal(await dictate(), first, 'balanced reuses the runner');
     assert.equal(editor, '原文' + first + first);
+    const beforeCancel = firstPreview();
     await record();
-    assert.deepEqual(input?.('\x1b'), { consume: true });
+    await beforeCancel;
+    assert.deepEqual(escape(), { consume: true });
     assert.equal(input, undefined);
+    assert.equal(widget, undefined);
     assert.equal(editor, '原文' + first + first);
+
+    await record();
+    await shortcut.handler(ctx); // Esc can also discard an in-flight final result.
+    assert.deepEqual(escape(), { consume: true });
+    assert.equal(widget, undefined);
+    assert.equal(editor, '原文' + first + first);
+
     picks.push('模式：', '节省内存');
     await command.handler('', ctx);
     assert.equal((await loadConfig()).mode, 'eco');

@@ -7,7 +7,9 @@
 //! One JSON object per line on stdout:
 //!
 //! - `{"event":"ready"}`: model loaded, awaiting commands (interactive mode only)
-//! - stdin `{"cmd":"start"}` -> `{"event":"recording"}`
+//! - stdin `{"cmd":"start"}` -> `{"event":"recording","meter":true}`
+//! - stdin `{"cmd":"meter"}` -> optional `{"event":"preview","text":"..."}`, then
+//!   `{"event":"meter","ms":500,"peak":0.1}` as the poll acknowledgement
 //! - stdin `{"cmd":"stop"}` -> `{"event":"result","text":"..."}`
 //! - stdin `{"cmd":"cancel"}` -> `{"event":"cancelled"}`
 //! - any failure -> `{"event":"error","message":"..."}`; the process stays alive
@@ -16,6 +18,7 @@
 //! written to disk.
 
 mod audio;
+mod preview;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +29,7 @@ use serde_json::{Value, json};
 use tinyasr::{Files, Models, Transcription};
 
 use audio::{Recorded, Recorder};
+use preview::Preview;
 
 /// Silero VAD, gzipped to keep the binary small; inflated once at startup.
 const SILERO_VAD_GZ: &[u8] = include_bytes!("../assets/silero_vad.onnx.gz");
@@ -64,19 +68,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    let vad = gunzip(SILERO_VAD_GZ).map_err(|e| format!("silero_vad.onnx.gz: {e}"))?;
-    let asr = read_model(&cli.model)?;
-
-    let mut models = Models::load(Files {
-        asr: &asr,
-        vad: &vad,
-    })
-    .map_err(|e| format!("load {}: {e}", cli.model.display()))?;
-    // `Models` owns the parsed form; the raw file bytes are dead weight from here on.
-    drop(asr);
-    drop(vad);
-    models.set_threads(THREADS);
-
+    let models = load_models(&cli.model)?;
     check_lang(&models, &cli.lang)?;
 
     match cli.pcm.as_deref() {
@@ -86,6 +78,18 @@ fn run(cli: Cli) -> Result<(), String> {
             serve(&models, &cli.lang)
         }
     }
+}
+
+fn load_models(path: &Path) -> Result<Models, String> {
+    let vad = gunzip(SILERO_VAD_GZ).map_err(|e| format!("silero_vad.onnx.gz: {e}"))?;
+    let asr = read_model(path)?;
+    let mut models = Models::load(Files {
+        asr: &asr,
+        vad: &vad,
+    })
+    .map_err(|e| format!("load {}: {e}", path.display()))?;
+    models.set_threads(THREADS);
+    Ok(models)
 }
 
 /// Rejects a language this model does not have, using the library's own check so the
@@ -153,19 +157,9 @@ fn read_bounded(reader: impl Read) -> Result<Vec<u8>, String> {
 }
 
 fn serve(models: &Models, lang: &str) -> Result<(), String> {
-    let stdin = std::io::stdin();
-    let mut input = BufReader::new(stdin.lock());
-    let mut line = String::new();
-    let mut recorder: Option<Recorder> = None;
-
-    loop {
-        line.clear();
-        match input.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => return Err(format!("stdin: {e}")),
-        }
-
+    let mut recording = None;
+    for line in std::io::stdin().lock().lines() {
+        let line = line.map_err(|err| format!("stdin: {err}"))?;
         let command = match command_of(&line) {
             Ok(command) => command,
             Err(message) => {
@@ -174,30 +168,40 @@ fn serve(models: &Models, lang: &str) -> Result<(), String> {
             }
         };
 
-        match command.as_str() {
-            "start" => {
-                if recorder.is_some() {
-                    emit_error("already recording");
+        let reply = match command.as_str() {
+            "start" if recording.is_some() => Err("already recording".into()),
+            "start" => Recorder::start().and_then(|recorder| {
+                let preview = Preview::new(models, lang, recorder.rate())?;
+                recording = Some((recorder, preview));
+                Ok(json!({"event": "recording", "meter": true}))
+            }),
+            "meter" => {
+                let Some((recorder, preview)) = &mut recording else {
                     continue;
+                };
+                let reply = poll_recording(recorder, preview);
+                if reply.is_err() {
+                    recording = None;
                 }
-                match Recorder::start() {
-                    Ok(started) => {
-                        recorder = Some(started);
-                        emit(json!({"event": "recording"}));
-                    }
-                    Err(message) => emit_error(message),
-                }
+                reply
             }
-            "stop" => match recorder.take() {
-                Some(started) => finish_recording(models, lang, started),
-                None => emit_error("not recording"),
+            "stop" => match recording.take() {
+                Some((recorder, preview)) => {
+                    // Free the live decoder before starting the authoritative final pass.
+                    drop(preview);
+                    finish_recording(models, lang, recorder.stop())
+                }
+                None => Err("not recording".into()),
             },
             "cancel" => {
-                // Dropping the recorder closes the stream; nothing is transcribed.
-                recorder = None;
-                emit(json!({"event": "cancelled"}));
+                recording = None;
+                Ok(json!({"event": "cancelled"}))
             }
-            other => emit_error(format!("unknown command {other:?}")),
+            other => Err(format!("unknown command {other:?}")),
+        };
+        match reply {
+            Ok(value) => emit(value),
+            Err(message) => emit_error(message),
         }
     }
 
@@ -205,35 +209,30 @@ fn serve(models: &Models, lang: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn finish_recording(models: &Models, lang: &str, recorder: Recorder) {
-    let Recorded {
-        samples,
-        rate,
-        error,
-    } = recorder.stop();
-
-    if let Some(message) = error {
-        emit_error(format!("capture: {message}"));
-        return;
+fn poll_recording(recorder: &mut Recorder, preview: &mut Preview<'_>) -> Result<Value, String> {
+    let (ms, fresh) = recorder.poll().map_err(|err| format!("capture: {err}"))?;
+    let peak = audio::peak(&fresh);
+    if let Some(text) = preview
+        .push(fresh)
+        .map_err(|err| format!("preview: {err}"))?
+    {
+        emit(json!({"event": "preview", "text": text}));
     }
-    if samples.is_empty() {
-        emit_error("未采集到声音，请检查麦克风权限");
-        return;
-    }
+    Ok(json!({"event": "meter", "ms": ms, "peak": peak}))
+}
 
-    let audio = match audio::resample_to_16k(&samples, rate) {
-        Ok(audio) => audio,
-        Err(message) => {
-            emit_error(message);
-            return;
-        }
-    };
-    drop(samples);
-
-    match transcribe(models, lang, &audio) {
-        Ok(text) => emit(json!({"event": "result", "text": text})),
-        Err(message) => emit_error(message),
+fn finish_recording(models: &Models, lang: &str, clip: Recorded) -> Result<Value, String> {
+    if let Some(message) = clip.error {
+        return Err(format!("capture: {message}"));
     }
+    if clip.samples.is_empty() {
+        return Err("未采集到声音，请检查麦克风权限".into());
+    }
+    transcribe(
+        models,
+        lang,
+        audio::resample_to_16k(clip.samples, clip.rate)?,
+    )
 }
 
 fn transcribe_file(models: &Models, lang: &str, path: &Path) -> Result<(), String> {
@@ -241,32 +240,29 @@ fn transcribe_file(models: &Models, lang: &str, path: &Path) -> Result<(), Strin
     if audio.is_empty() {
         return Err(format!("{}: no audio", path.display()));
     }
-    let text = transcribe(models, lang, &audio)?;
-    emit(json!({"event": "result", "text": text}));
+    emit(transcribe(models, lang, audio)?);
     Ok(())
 }
 
-fn transcribe(models: &Models, lang: &str, audio: &[f32]) -> Result<String, String> {
+fn transcribe(models: &Models, lang: &str, mut audio: Vec<f32>) -> Result<Value, String> {
+    let gain = audio::boost_quiet_audio(&mut audio);
     let mut transcription = Transcription::new(models, lang, tinyasr::DEFAULT_BEAM)?;
-    let mut pieces: Vec<(String, bool)> = Vec::new();
+    let mut words = Vec::new();
 
     for chunk in audio.chunks(PUSH_CHUNK) {
         transcription.push(chunk);
-        drain(&mut transcription, &mut pieces);
+        words.extend(transcription.by_ref().flatten());
     }
     transcription.finish();
-    drain(&mut transcription, &mut pieces);
+    words.extend(transcription.flatten());
 
-    Ok(join_words(
-        pieces.iter().map(|(text, join)| (text.as_str(), *join)),
-    ))
-}
-
-/// Takes every piece decoded so far (`Transcription` is an `Iterator<Item = Vec<Word>>`).
-fn drain(transcription: &mut Transcription<'_>, out: &mut Vec<(String, bool)>) {
-    for piece in transcription.by_ref() {
-        out.extend(piece.into_iter().map(|word| (word.text, word.join)));
-    }
+    let text = join_words(words.iter().map(|word| (&word.text, word.join)));
+    let end = words.last().map_or(0.0, |word| word.end);
+    Ok(json!({
+        "event": "result", "text": text, "gain": gain,
+        "audioMs": audio.len() * 1000 / tinyasr::SAMPLE_RATE as usize,
+        "wordEndMs": (end * 1000.0).round() as usize,
+    }))
 }
 
 /// `join` marks a word written without a space before it (Chinese: one per character).
@@ -277,12 +273,10 @@ where
 {
     let mut out = String::new();
     for (text, join) in words {
-        if out.is_empty() || join {
-            out.push_str(text.as_ref());
-        } else {
+        if !out.is_empty() && !join {
             out.push(' ');
-            out.push_str(text.as_ref());
         }
+        out.push_str(text.as_ref());
     }
     out.trim().to_string()
 }

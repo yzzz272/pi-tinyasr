@@ -35,6 +35,7 @@ impl Recorded {
 pub struct Recorder {
     stream: cpal::Stream,
     capture: Arc<Mutex<Recorded>>,
+    preview_pos: usize,
 }
 
 impl Recorder {
@@ -62,7 +63,28 @@ impl Recorder {
             format => return Err(format!("不支持的麦克风格式: {format}")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { stream, capture })
+        Ok(Self {
+            stream,
+            capture,
+            preview_pos: 0,
+        })
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.capture.lock().unwrap().rate
+    }
+
+    // Copy only unseen audio. Release the callback lock before doing any inference.
+    pub fn poll(&mut self) -> Result<(usize, Vec<f32>), String> {
+        let audio = self.capture.lock().unwrap();
+        if let Some(err) = &audio.error {
+            return Err(err.clone());
+        }
+        let count = audio.samples.len();
+        let rate = audio.rate as usize;
+        let fresh = audio.samples[self.preview_pos..].to_vec();
+        self.preview_pos = count;
+        Ok((count * 1000 / rate, fresh))
     }
 
     pub fn stop(self) -> Recorded {
@@ -97,12 +119,31 @@ where
         .map_err(|e| e.to_string())
 }
 
-pub fn resample_to_16k(samples: &[f32], rate: u32) -> Result<Vec<f32>, String> {
+pub fn mono_resampler(rate: u32) -> Result<Option<FftFixedInOut<f32>>, String> {
     if rate as usize == TARGET_RATE {
-        return Ok(samples.to_vec());
+        return Ok(None);
     }
-    let mut resampler = FftFixedInOut::<f32>::new(rate as usize, TARGET_RATE, 1024, 1)
-        .map_err(|e| e.to_string())?;
+    FftFixedInOut::new(rate as usize, TARGET_RATE, 1024, 1)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+pub fn append_fft(
+    fft: &mut FftFixedInOut<f32>,
+    block: &[f32],
+    output: &mut Vec<f32>,
+) -> Result<(), String> {
+    let offset = output.len();
+    output.resize(offset + fft.output_frames_next(), 0.0);
+    fft.process_into_buffer(&[block], &mut [&mut output[offset..]], None)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub fn resample_to_16k(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>, String> {
+    let Some(mut resampler) = mono_resampler(rate)? else {
+        return Ok(samples);
+    };
     let target = samples.len() * TARGET_RATE / rate as usize;
     let mut output = Vec::with_capacity(target + resampler.output_frames_next() * 2);
     let mut block = vec![0.0; resampler.input_frames_next()];
@@ -110,14 +151,32 @@ pub fn resample_to_16k(samples: &[f32], rate: u32) -> Result<Vec<f32>, String> {
     for chunk in samples.chunks(block.len()).chain(std::iter::once(&[][..])) {
         block[..chunk.len()].copy_from_slice(chunk);
         block[chunk.len()..].fill(0.0);
-        let mono = resampler
-            .process(&[&block], None)
-            .map_err(|e| e.to_string())?;
-        output.extend_from_slice(&mono[0]);
+        append_fft(&mut resampler, &block, &mut output)?;
     }
     output.drain(..resampler.output_delay());
     output.truncate(target);
     Ok(output)
+}
+
+/// Apply one gain to the whole clip before VAD. Never turn up pauses separately
+/// or attenuate normal speech. Peaks below -60 dBFS are likely just noise.
+pub fn boost_quiet_audio(samples: &mut [f32]) -> f32 {
+    apply_gain(samples, peak(samples))
+}
+
+pub fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0_f32, |p, x| p.max(x.abs()))
+}
+
+pub fn apply_gain(samples: &mut [f32], peak: f32) -> f32 {
+    if !(0.001..0.2).contains(&peak) {
+        return 1.0;
+    }
+    let gain = (0.2 / peak).min(32.0);
+    for sample in samples {
+        *sample *= gain;
+    }
+    gain
 }
 
 pub fn read_pcm16le(path: &Path) -> Result<Vec<f32>, String> {
@@ -142,6 +201,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_gain_is_bounded_and_preserves_pauses() {
+        let mut quiet = [-0.004, 0.0, 0.002];
+        assert_eq!(boost_quiet_audio(&mut quiet), 32.0);
+        assert_eq!(quiet, [-0.128, 0.0, 0.064]);
+        let mut soft = [0.05, -0.1];
+        assert_eq!(boost_quiet_audio(&mut soft), 2.0);
+        assert_eq!(soft, [0.1, -0.2]);
+        for mut clip in [[0.0, 0.0], [0.0001, -0.0005], [0.01, -0.9]] {
+            let before = clip;
+            assert_eq!(boost_quiet_audio(&mut clip), 1.0);
+            assert_eq!(clip, before);
+        }
+    }
+
+    #[test]
     fn stereo_is_mixed_and_capture_is_bounded() {
         let mut capture = Recorded {
             samples: vec![],
@@ -155,12 +229,37 @@ mod tests {
     }
 
     #[test]
+    fn long_capture_survives_callback_boundaries_and_a_silent_pause() {
+        let mut capture = Recorded {
+            samples: vec![],
+            rate: 48000,
+            error: None,
+        };
+        for second in 0..30 {
+            let level = if second == 0 || second == 29 {
+                0.5f32
+            } else {
+                0.0
+            };
+            for _ in 0..100 {
+                capture.append(&[level; 480], 1);
+            }
+        }
+        let audio = resample_to_16k(capture.samples, capture.rate).unwrap();
+        assert_eq!(audio.len(), 30 * TARGET_RATE);
+        assert!(audio[TARGET_RATE / 2] > 0.45);
+        assert!(audio[15 * TARGET_RATE].abs() < 0.001);
+        assert!(audio[29 * TARGET_RATE + TARGET_RATE / 2] > 0.45);
+    }
+
+    #[test]
     fn resampling_preserves_duration_and_tail() {
         for rate in [16000, 44100, 48000] {
             let mut samples = vec![0.0; rate + 347];
             samples[rate + 300] = 1.0;
-            let out = resample_to_16k(&samples, rate as u32).unwrap();
-            assert_eq!(out.len(), samples.len() * TARGET_RATE / rate);
+            let expected = samples.len() * TARGET_RATE / rate;
+            let out = resample_to_16k(samples, rate as u32).unwrap();
+            assert_eq!(out.len(), expected);
             assert!(out[TARGET_RATE..].iter().any(|x| x.abs() > 0.1));
         }
     }
