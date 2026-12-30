@@ -9,8 +9,8 @@ import { catalog } from "../catalog.ts";
 test("Pi can load the packaged entry without a model or microphone", async t => {
   const dir = await mkdtemp(join(tmpdir(), "asr-loader-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const root = resolve(import.meta.dirname, "..");
-  const result = await discoverAndLoadExtensions([join(root, "index.ts")], dir, dir);
+  const root = process.env.TINYASR_TEST_PACKAGE ?? resolve(import.meta.dirname, "..");
+  const result = await discoverAndLoadExtensions([root], dir, dir);
   assert.deepEqual(result.errors, []);
   const ext = result.extensions.find(item => item.commands.has("asr"));
   assert.ok(ext);

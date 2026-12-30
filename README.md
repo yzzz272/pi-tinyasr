@@ -4,9 +4,21 @@
 
 适用于 Apple Silicon Mac 上的 Pi 交互式终端。模型按需下载，语音识别不依赖 Python、后台服务或 Telegram 账号。
 
-## 快速开始
+## 安装
 
-需要原生 `arm64` 环境、Pi 和 Node.js 22.19+（已验证 Pi 1.12.0）。从源码构建还需要 Git、稳定版 Rust/Cargo 和 Xcode Command Line Tools（或完整 Xcode）。在项目目录运行：
+支持 Apple Silicon（原生 `arm64`），需要 Git、Pi 和 Node.js 22.19+（已验证 Pi 1.12.0）。
+
+### 直接安装
+
+```sh
+pi install git:github.com/yzzz272/pi-tinyasr@dist
+```
+
+`dist` 包含 GitHub Actions 构建好的运行器，不需要本地编译。仓库是私有的，需先让 Git 能访问该仓库。更新时运行 `pi update git:github.com/yzzz272/pi-tinyasr@dist`，再在 Pi 里执行 `/reload`。
+
+### 从源码试用
+
+在 `main` 源码目录用稳定版 Rust/Cargo 和 Xcode Command Line Tools（或完整 Xcode）构建：
 
 ```sh
 npm run build
@@ -14,6 +26,8 @@ pi -e .
 ```
 
 首次构建需要联网获取固定版本的 TinyASR 源码及 Cargo 依赖，**不会下载语音模型**。已有可用的 `bin/pi-tinyasr-runner` 时可以跳过构建。`pi -e .` 仅在本次会话加载；要长期启用，请在项目目录运行 `pi install "$PWD"`，并保留该目录。更新已安装的版本后，在 Pi 里执行 `/reload`。
+
+## 使用
 
 1. **选模型。** 在 Pi 里输入 `/asr`，选「语言」，例如「普通话（简体）」，确认下载。下载期间可按 `Esc` 取消。
 2. **开始说话。** 关闭菜单，按 `Ctrl+Alt+V`。等编辑器上方出现「录音」后说话。音量条反映麦克风输入，预览显示最近的一段文字。
@@ -47,7 +61,9 @@ pi -e .
 
 ## 开发与验证
 
-[Pi 扩展](index.ts)负责界面和编辑器插入，[Rust 运行器](runner/src/main.rs)负责采音和推理；两者通过标准输入输出交换 JSON Lines。实时预览不会被当成最终稿插入。
+[Pi 扩展](index.ts)负责界面和编辑器插入，[Rust 运行器](https://github.com/yzzz272/pi-tinyasr/blob/main/runner/src/main.rs)负责采音和推理；两者通过标准输入输出交换 JSON Lines。
+
+`main` 更新后，[分发 workflow](https://github.com/yzzz272/pi-tinyasr/blob/main/.github/workflows/distribute.yml)在 Apple Silicon 上构建并测试，成功后更新 `dist`。分发包只包含运行所需文件，不包含开发依赖或语音模型。
 
 首次运行 Rust 测试前，先执行 `npm run build` 准备上游源码。以下检查都不使用麦克风：
 
