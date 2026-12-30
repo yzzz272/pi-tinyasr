@@ -1,0 +1,31 @@
+{
+  "name": "pi-tinyasr",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Offline TinyASR voice input for Pi on Apple Silicon",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "*.ts",
+    "!*.test.ts",
+    "bin/pi-tinyasr-runner",
+    "licenses/"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}
