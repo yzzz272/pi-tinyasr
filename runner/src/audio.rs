@@ -42,12 +42,12 @@ impl Recorder {
     pub fn start() -> Result<Self, String> {
         let device = cpal::default_host()
             .default_input_device()
-            .ok_or("未找到麦克风")?;
+            .ok_or("No microphone found.")?;
         let supported = device.default_input_config().map_err(|e| e.to_string())?;
         let cfg = supported.config();
         let rate = cfg.sample_rate.0;
         if cfg.channels == 0 || !(8000..=192000).contains(&rate) {
-            return Err("不支持的麦克风采样配置".into());
+            return Err("Unsupported microphone sample configuration.".into());
         }
         // Reserve up front so the audio callback doesn't grow the buffer.
         let capture = Arc::new(Mutex::new(Recorded {
@@ -60,7 +60,7 @@ impl Recorder {
             SampleFormat::I16 => open::<i16>(&device, &cfg, &capture),
             SampleFormat::I32 => open::<i32>(&device, &cfg, &capture),
             SampleFormat::U16 => open::<u16>(&device, &cfg, &capture),
-            format => return Err(format!("不支持的麦克风格式: {format}")),
+            format => return Err(format!("Unsupported microphone sample format: {format}")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
         Ok(Self {

@@ -32,6 +32,20 @@ type Request = {
 
 type Job = { request: Request; phase: Phase; poll?: Poll };
 
+// Older bundled runners emit these diagnostics in Chinese.
+function runnerError(message?: string): string {
+  switch (message) {
+    case '未找到麦克风': return 'No microphone found.';
+    case '不支持的麦克风采样配置': return 'Unsupported microphone sample configuration.';
+    case '未采集到声音，请检查麦克风权限': return 'No audio captured. Check microphone permissions.';
+  }
+  const formatPrefix = '不支持的麦克风格式: ';
+  if (message?.startsWith(formatPrefix)) {
+    return `Unsupported microphone sample format: ${message.slice(formatPrefix.length)}`;
+  }
+  return message || 'Speech recognition failed.';
+}
+
 // Reusing a model process does not keep its microphone open.
 export class Recorder {
   private child?: ChildProcessWithoutNullStreams;
@@ -54,7 +68,7 @@ export class Recorder {
     if (this.lang !== request.lang) this.cancel();
     const job: Job = { request, phase: 'loading' };
     this.job = job;
-    this.enter(job, 'loading', 30_000, () => this.fail('模型或麦克风启动超时'));
+    this.enter(job, 'loading', 30_000, () => this.fail('Timed out while loading the model or starting the microphone.'));
     if (this.child) this.send('start');
     else this.launch(this.command, request);
   }
@@ -64,7 +78,7 @@ export class Recorder {
     if (job?.phase === 'loading') return this.cancel();
     if (job?.phase !== 'recording') return;
     clearInterval(this.pollTimer);
-    this.enter(job, 'transcribing', 60_000, () => this.fail('识别超时'));
+    this.enter(job, 'transcribing', 60_000, () => this.fail('Transcription timed out.'));
     this.send('stop');
   }
 
@@ -82,12 +96,12 @@ export class Recorder {
     this.lang = lang;
     child.stderr.resume();
     const fail = (err: Error) => {
-      if (this.child === child) this.fail(`语音运行器不可用：${err.message}`);
+      if (this.child === child) this.fail(`Could not run the speech runner: ${err.message}`);
     };
     const lines = createInterface({ input: child.stdout });
     for (const source of [child, child.stdin, child.stdout, lines]) source.on('error', fail);
     child.on('close', (code, signal) => {
-      if (this.child === child) this.fail(`语音运行器退出：${signal ?? code}`);
+      if (this.child === child) this.fail(`Speech runner exited: ${signal ?? code}`);
     });
     lines.on('line', line => {
       if (this.child === child && this.job) this.receive(this.job, line);
@@ -97,11 +111,11 @@ export class Recorder {
   private receive(job: Job, line: string) {
     let event: RunnerEvent;
     try { event = JSON.parse(line); }
-    catch { return this.fail('运行器返回了无效数据'); }
+    catch { return this.fail('Speech runner returned invalid data.'); }
     const { phase, poll, request } = job;
     switch (event?.event) {
       case 'error':
-        return this.fail(String(event.message || '语音识别失败'));
+        return this.fail(runnerError(typeof event.message === 'string' ? event.message : undefined));
       case 'ready':
         if (phase === 'loading') return this.send('start');
         break;
@@ -129,7 +143,7 @@ export class Recorder {
         }
         return request.onResult(event);
     }
-    this.fail('运行器状态异常');
+    this.fail('Unexpected speech runner event.');
   }
 
   private poll(job: Job) {

@@ -226,7 +226,7 @@ fn finish_recording(models: &Models, lang: &str, clip: Recorded) -> Result<Value
         return Err(format!("capture: {message}"));
     }
     if clip.samples.is_empty() {
-        return Err("未采集到声音，请检查麦克风权限".into());
+        return Err("No audio captured. Check microphone permissions.".into());
     }
     transcribe(
         models,

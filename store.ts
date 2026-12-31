@@ -73,7 +73,7 @@ export async function saveConfig(config: Config): Promise<void> {
   const target = configPath();
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporary, JSON.stringify(config) + '\n', { flag: 'wx', mode: 0o600 });
+    await writeFile(temporary, `${JSON.stringify(config)}\n`, { flag: 'wx', mode: 0o600 });
     await rename(temporary, target);
   } finally {
     await rm(temporary, { force: true });
@@ -86,11 +86,11 @@ export async function downloadModel(
   signal: AbortSignal,
 ): Promise<void> {
   // Only the bundled catalog selects a pack. Neither config nor user input supplies a URL.
-  if (!catalog.includes(entry) || !/^[a-z-]+\.tzf\.gz$/.test(entry.file)) throw new Error('未知语言包');
+  if (!catalog.includes(entry) || !/^[a-z-]+\.tzf\.gz$/.test(entry.file)) throw new Error('Unknown model pack.');
   const url = new URL(entry.url);
   if (url.origin !== 'https://huggingface.co' ||
       !/^\/TelegramMessenger\/TinyASR\/resolve\/[a-f0-9]{40}\/models\/[a-z-]+\.tzf\.gz$/.test(url.pathname) ||
-      !url.pathname.endsWith(`/${entry.file}`)) throw new Error('无效的模型地址');
+      !url.pathname.endsWith(`/${entry.file}`)) throw new Error('Invalid model download URL.');
   await mkdir(modelsDir(), { recursive: true });
   const target = installedPath(entry);
   const temporary = `${target}.${randomUUID()}.part`;
@@ -105,7 +105,7 @@ export async function downloadModel(
     try {
       for await (const chunk of response.body) {
         written += chunk.length;
-        if (written > entry.size) throw new Error('下载数据超过预期大小');
+        if (written > entry.size) throw new Error('Model download exceeds the expected size.');
         await handle.writeFile(chunk);
         hash.update(chunk);
         const percent = Math.min(99, Math.floor(written / entry.size * 100));
@@ -119,7 +119,7 @@ export async function downloadModel(
     }
     signal.throwIfAborted();
     if (written !== entry.size || hash.digest('hex') !== entry.sha256) {
-      throw new Error('模型大小或 SHA-256 校验失败');
+      throw new Error('Model size or SHA-256 verification failed.');
     }
     await rename(temporary, target);
     onProgress(100);

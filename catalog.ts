@@ -42,19 +42,19 @@ const packs: [string, number, string, string][] = [
 ];
 
 const labels: Record<string, string> = {
-  "zh-Hans": "普通话（简体）",
-  "zh-Hant": "普通话（繁体）",
-  "ar-Levantine": "阿拉伯语（黎凡特）",
-  "ar-Gulf": "阿拉伯语（海湾）",
-  "sr_latn": "塞尔维亚语（拉丁文）",
-  "no-Bokmål": "书面挪威语",
-  "no-Nynorsk": "新挪威语",
-  "ku-Kurmanji": "库尔德语（库尔曼吉）",
-  "ku-Sorani": "库尔德语（索拉尼）",
-  "uz-Latin-Russian": "乌兹别克语（拉丁文与俄语）",
+  "zh-Hans": "Mandarin (Simplified)",
+  "zh-Hant": "Mandarin (Traditional)",
+  "ar-Levantine": "Arabic (Levantine)",
+  "ar-Gulf": "Arabic (Gulf)",
+  "sr_latn": "Serbian (Latin)",
+  "no-Bokmål": "Norwegian Bokmål",
+  "no-Nynorsk": "Norwegian Nynorsk",
+  "ku-Kurmanji": "Kurdish (Kurmanji)",
+  "ku-Sorani": "Kurdish (Sorani)",
+  "uz-Latin-Russian": "Uzbek (Latin and Russian)",
 };
 
-const names = new Intl.DisplayNames("zh-Hans", { type: "language" });
+const names = new Intl.DisplayNames("en", { type: "language" });
 export const catalog = packs.flatMap(([file, size, sha256, codes]) =>
   codes.split(" ").map(code => ({
     code, file, size, sha256,

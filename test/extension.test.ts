@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { discoverAndLoadExtensions, type ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { visibleWidth } from '@earendil-works/pi-tui';
+import { Recorder } from '../recorder.ts';
 import { baseDir, downloadModel, entryFor, installedPath, loadConfig, modelsDir } from '../store.ts';
 
 async function sandbox(t: TestContext) {
@@ -32,13 +33,38 @@ test('corrupt, oversized and interrupted downloads never replace an installed fi
   const download = () => downloadModel(entry, () => {}, new AbortController().signal);
   await assert.rejects(download(), /SHA-256/);
   fetch.mock.mockImplementation(async () => new Response('oversize'));
-  await assert.rejects(download(), /大小/);
+  await assert.rejects(download(), /exceeds the expected size/);
   fetch.mock.mockImplementation(async () => new Response(new ReadableStream({
     pull(controller) { controller.error(new Error('interrupted')); },
   })));
   await assert.rejects(download(), /interrupted/);
   assert.equal(await readFile(installedPath(entry), 'utf8'), 'old');
   assert.deepEqual(await readdir(modelsDir()), [entry.file]);
+});
+
+test('legacy runner diagnostics are reported in English', { timeout: 5000 }, async t => {
+  const errors = [
+    ['未找到麦克风', 'No microphone found.'],
+    ['不支持的麦克风采样配置', 'Unsupported microphone sample configuration.'],
+    ['不支持的麦克风格式: i24', 'Unsupported microphone sample format: i24'],
+    ['未采集到声音，请检查麦克风权限', 'No audio captured. Check microphone permissions.'],
+    ['Could not open the microphone: device busy', 'Could not open the microphone: device busy'],
+  ];
+  for (const [message, expected] of errors) {
+    const recorder = new Recorder({
+      executable: process.execPath,
+      args: ['-e', `console.log(JSON.stringify({ event: 'error', message: ${JSON.stringify(message)} }))`],
+    });
+    t.after(() => recorder.cancel());
+    const result = Promise.withResolvers<string>();
+    recorder.start({
+      modelPath: '', lang: 'zh-Hans', mode: 'eco',
+      onPhase() {}, onMeter() {}, onEnd() {},
+      onError: result.resolve,
+      onResult: () => result.reject(new Error('Unexpected transcript')),
+    });
+    assert.equal(await result.promise, expected);
+  }
 });
 
 // A Node child simulates the runner, including on Windows. No device is opened.
@@ -97,6 +123,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
   const command = ext.commands.get('asr')!;
   const shortcut = ext.shortcuts.get('ctrl+alt+v')!;
   const picks: string[] = [];
+  const menus = new Map<string, string[]>();
   const confirmations: string[] = [];
   const notices: string[] = [];
   let input: ((key: string) => unknown) | undefined;
@@ -119,7 +146,8 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
   };
   let result = Promise.withResolvers<string>();
   const ctx = { mode: 'tui', ui: {
-    select: async (_title: string, choices: string[]) => {
+    select: async (title: string, choices: string[]) => {
+      menus.set(title, choices);
       const key = picks.shift();
       if (!key) return;
       const option = choices.find(s => s.includes(key));
@@ -133,7 +161,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
       widget = renderWidget?.(80);
       if (!widget) return;
       frames.push(widget);
-      if (widget[0].includes('录音')) recording.resolve();
+      if (widget[0].includes('Recording')) recording.resolve();
       observeWidget?.(widget);
     },
     onTerminalInput: (cb: typeof input) => { input = cb; return () => { input = undefined; }; },
@@ -147,10 +175,12 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     await mkdir(modelsDir(), { recursive: true });
     await writeFile(installedPath(entry), '');
     await truncate(installedPath(entry), entry.size);
-    picks.push('语言：', 'zh-Hans', '语言：', 'zh-Hant');
+    picks.push('Recognition language:', 'zh-Hans', 'Recognition language:', 'zh-Hant');
     await command.handler('', ctx);
     assert.equal((await loadConfig()).lang, 'zh-Hant');
     assert.equal(confirmations.length, 0);
+    assert.ok(menus.get('Voice input (/asr)')?.includes('Recognition language: Mandarin (Traditional)'));
+    assert.ok(menus.get('Recognition language')?.some(label => label.startsWith('Mandarin (Simplified) (zh-Hans)')));
 
     const record = async () => {
       recording = Promise.withResolvers<void>();
@@ -163,16 +193,16 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
       await shortcut.handler(ctx);
       return result.promise;
     };
-    const firstPreview = () => nextWidget(([, draft]) => draft === '预览：你号');
+    const firstPreview = () => nextWidget(([, draft]) => draft === 'Preview: 你号');
     const firstDraft = firstPreview();
     await record();
     const metered = await firstDraft;
-    assert.match(metered[0], /录音 0\.5 秒.*▰/);
-    assert.equal(metered[1], '预览：你号');
-    await nextWidget(([, draft]) => draft === '预览：你好');
-    await nextWidget(([line, draft]) => line.includes('录音') && !draft);
+    assert.match(metered[0], /Recording 0\.5 s.*▰/);
+    assert.equal(metered[1], 'Preview: 你号');
+    await nextWidget(([, draft]) => draft === 'Preview: 你好');
+    await nextWidget(([line, draft]) => line.includes('Recording') && !draft);
     await nextWidget(([, draft]) => !!draft?.endsWith('最新内容'));
-    assert.match(renderWidget!(18)[1], /^预览：…旧*最新内容$/);
+    assert.match(renderWidget!(18)[1], /^Preview: …旧*最新内容$/);
     for (const width of [1, 5, 8, 18, 80]) {
       assert.ok(renderWidget!(width).every(line => visibleWidth(line) <= width));
     }
@@ -181,11 +211,12 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     const first = await result.promise;
     assert.match(first, /^你好\d+$/);
     assert.equal(widget, undefined);
-    assert.ok(frames.some(lines => lines.length === 1 && lines[0] === '正在识别…'));
+    assert.ok(frames.some(lines => lines.length === 1 && lines[0] === 'Transcribing…'));
     assert.ok(!frames.flat().some(line => line.includes('过期预览')));
-    assert.match(notices.at(-1)!, /尾段未识别到文字/);
+    assert.match(notices.at(-1)!, /No words were recognized near the end/);
     await command.handler('status', ctx);
-    assert.match(notices.at(-1)!, /采集 12\.5 秒 · 末词 3\.2 秒.*增益 32\.0×/);
+    assert.match(notices.at(-1)!, /Recognition language: Mandarin \(Traditional\) \(zh-Hant\)/);
+    assert.match(notices.at(-1)!, /captured 12\.5 s · last word at 3\.2 s.*gain 32\.0×/);
     assert.equal(await dictate(), first, 'balanced reuses the runner');
     assert.equal(editor, '原文' + first + first);
     const beforeCancel = firstPreview();
@@ -202,13 +233,13 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     assert.equal(widget, undefined);
     assert.equal(editor, '原文' + first + first);
 
-    picks.push('模式：', '节省内存');
+    picks.push('Mode:', 'Low memory');
     await command.handler('', ctx);
     assert.equal((await loadConfig()).mode, 'eco');
     assert.notEqual(await dictate(), await dictate(), 'eco restarts between requests');
-    picks.push('删除已安装模型', 'zh-Hans');
+    picks.push('Delete installed model', 'zh-Hans');
     await command.handler('', ctx);
-    assert.match(confirmations[0], /繁体/);
+    assert.match(confirmations[0], /Mandarin \(Traditional\)/);
     assert.equal((await loadConfig()).lang, '');
     assert.deepEqual(await readdir(modelsDir()), []);
   } finally {
