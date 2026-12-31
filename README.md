@@ -24,7 +24,7 @@ Starting with `v0.1.1`, use `/tinyasr`. The interface is in English and the lang
 
 1. Open `/tinyasr`, choose **Recognition language**, and download its model.
 2. Press `Ctrl+Alt+V` to start. Speak when **Recording** appears.
-3. To stop, press `Ctrl+Alt+V` again or `Enter` (available in the current source). The final transcript goes into your draft without being sent.
+3. To stop, press `Ctrl+Alt+V` again or `Enter` (v0.2.1 and later). The final transcript goes into your draft without being sent.
 4. Press `Esc` to cancel without changing your draft.
 
 **Search languages…** filters by native name, English name, or code. Installed languages appear first. Recording shows the time remaining until the 119-second auto-stop. The countdown turns red for the last 15 seconds.

@@ -24,7 +24,7 @@ Apple Silicon Mac 已实测麦克风输入。Windows 和 Linux 构建通过了 C
 
 1. 输入 `/tinyasr`，在 **Recognition language** 中选择识别语言并下载模型。
 2. 按 `Ctrl+Alt+V` 开始录音，等 **Recording** 出现后说话。
-3. 再按 `Ctrl+Alt+V`，或按 `Enter`（当前源码支持）停录。最终文字只插入草稿，不会发送。
+3. 再按 `Ctrl+Alt+V`，或按 `Enter`（`v0.2.1` 起支持）停录。最终文字只插入草稿，不会发送。
 4. 按 `Esc` 取消，不改动草稿。
 
 在语言选择器中，用 **Search languages…** 按原文名称、英文名或代码搜索。已安装的语言排在前面。录音开始后即显示倒计时，最后 15 秒变为红色，到 119 秒自动停止。
