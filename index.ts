@@ -58,25 +58,58 @@ function showRecording(ctx: ExtensionContext, status: string, draft = '') {
   }));
 }
 
-export default function register(pi: ExtensionAPI, recorder = new Recorder()): void {
+export default function register(pi: ExtensionAPI, recorder = new Recorder(), readConfig = loadConfig): void {
   let busy = false;
   let shutdown = false;
+  let pendingStart: AbortController | undefined;
   let download: AbortController | undefined;
   let lastSummary: string | undefined;
 
   async function toggle(ctx: ExtensionContext) {
+    if (ctx.mode !== 'tui' || shutdown) return;
+    // Stop and cancel must work even when a menu or a status read is busy.
+    if (pendingStart) return pendingStart.abort();
     if (recorder.active) return recorder.stop();
+    return handle(ctx, () => prepareRecording(ctx));
+  }
+
+  async function prepareRecording(ctx: ExtensionContext) {
     if (!recorder.supported) {
       return ctx.ui.notify('Voice input supports macOS arm64, Windows x64, and Linux x64 only.', 'warning');
     }
-    const config = await loadConfig();
-    const entry = entryFor(config.lang);
-    if (!entry || !await installed(entry)) {
-      ctx.ui.notify(`Use /${commandName} to choose a recognition language and download its model first.`, 'warning');
-      return;
+    const start = new AbortController();
+    pendingStart = start;
+    const unsubscribe = onEscape(ctx, () => {
+      if (pendingStart === start) start.abort();
+      else recorder.cancel();
+    });
+    const clearRecording = () => {
+      unsubscribe();
+      ctx.ui.setWidget('tinyasr', undefined);
+    };
+    start.signal.addEventListener('abort', clearRecording, { once: true });
+    try {
+      showRecording(ctx, 'Starting voice input… · Esc cancel');
+      const config = await readConfig();
+      if (start.signal.aborted) return;
+      const entry = entryFor(config.lang);
+      const present = entry && await installed(entry);
+      if (start.signal.aborted) return;
+      if (!entry || !present) {
+        ctx.ui.notify(`Use /${commandName} to choose a recognition language and download its model first.`, 'warning');
+        return;
+      }
+      startRecording(ctx, config, entry, clearRecording);
+      start.signal.removeEventListener('abort', clearRecording);
+    } catch (err) {
+      if (!start.signal.aborted) throw err;
+    } finally {
+      pendingStart = undefined;
+      start.abort();
     }
-    if (shutdown) return;
-    const unsubscribe = onEscape(ctx, () => recorder.cancel());
+  }
+
+  function startRecording(ctx: ExtensionContext, config: Config, entry: Entry, clearRecording: () => void) {
     let started = 0;
     let elapsedMs = 0;
     let draft = '';
@@ -103,10 +136,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder()): v
         const hint = sentAt - started - ms > 1800 ? 'Audio capture is lagging. Check your microphone.' : stopHint;
         showRecording(ctx, `● Recording ${seconds(ms)}  ${level}  ${hint}`, draft);
       },
-      onEnd() {
-        unsubscribe();
-        ctx.ui.setWidget('tinyasr', undefined);
-      },
+      onEnd: clearRecording,
       onError: message => ctx.ui.notify(message, 'error'),
       onResult({ text, audioMs, wordEndMs, gain }) {
         const finalText = text.trim();
@@ -188,7 +218,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder()): v
   }
 
   async function removeLanguage(ctx: ExtensionContext): Promise<void> {
-    const config = await loadConfig();
+    const config = await readConfig();
     const packs = await installedPacks();
     const local = catalog.filter(entry => packs.has(entry.file));
     if (!local.length) {
@@ -214,7 +244,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder()): v
   }
 
   async function showStatus(ctx: ExtensionContext): Promise<void> {
-    const config = await loadConfig();
+    const config = await readConfig();
     const entry = entryFor(config.lang);
     const present = entry ? await installed(entry) : false;
     const lines = [
@@ -231,7 +261,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder()): v
 
   async function openMenu(ctx: ExtensionContext): Promise<void> {
     while (!shutdown) {
-      const config = await loadConfig();
+      const config = await readConfig();
       const entry = entryFor(config.lang);
       const options = [
         'Status',
@@ -274,23 +304,26 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder()): v
 
   pi.registerCommand(commandName, {
     description: 'Offline voice input: language, model, and mode settings',
-    handler: async (args, ctx) => handle(ctx, async () => {
+    handler: async (args, ctx) => {
       const cmd = args.trim();
       if (cmd === 'toggle') return toggle(ctx);
-      if (cmd === 'status') return showStatus(ctx);
-      if (cmd) return ctx.ui.notify(`Usage: /${commandName} [status|toggle]`, 'warning');
-      if (recorder.active) return ctx.ui.notify('Stop voice input or press Esc to cancel first.', 'warning');
-      await openMenu(ctx);
-    }),
+      return handle(ctx, async () => {
+        if (cmd === 'status') return showStatus(ctx);
+        if (cmd) return ctx.ui.notify(`Usage: /${commandName} [status|toggle]`, 'warning');
+        if (recorder.active) return ctx.ui.notify('Stop voice input or press Esc to cancel first.', 'warning');
+        await openMenu(ctx);
+      });
+    },
   });
   pi.registerShortcut('ctrl+alt+v', {
     description: 'Start or stop voice input',
-    handler: ctx => handle(ctx, () => toggle(ctx)),
+    handler: toggle,
   });
   pi.on('session_start', () => { shutdown = false; });
   pi.on('session_shutdown', () => {
     shutdown = true;
     lastSummary = undefined;
+    pendingStart?.abort();
     download?.abort();
     recorder.cancel();
   });

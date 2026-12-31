@@ -3,10 +3,11 @@ import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { discoverAndLoadExtensions, type ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
+import { discoverAndLoadExtensions, type ExtensionAPI, type ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { visibleWidth } from '@earendil-works/pi-tui';
+import register from '../index.ts';
 import { Recorder } from '../recorder.ts';
-import { baseDir, downloadModel, entryFor, installedPath, loadConfig, modelsDir } from '../store.ts';
+import { baseDir, downloadModel, entryFor, installedPath, loadConfig, modelsDir, type Config } from '../store.ts';
 
 async function sandbox(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'asr-fixture-'));
@@ -67,14 +68,101 @@ test('legacy runner diagnostics are reported in English', { timeout: 5000 }, asy
   }
 });
 
+test('invalid timing and gain do not invalidate a runner result', { timeout: 5000 }, async t => {
+  const script = `const send = (event) => console.log(JSON.stringify(event));
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { cmd } = JSON.parse(line);
+  if (cmd === 'start') send({ event: 'recording' });
+  if (cmd === 'stop') send({ event: 'result', text: 'valid text', audioMs: '1000', wordEndMs: -1, gain: 33 });
+});
+send({ event: 'ready' });`;
+  const recorder = new Recorder({ executable: process.execPath, args: ['-e', script] });
+  t.after(() => recorder.cancel());
+  const result = Promise.withResolvers<unknown>();
+  recorder.start({
+    modelPath: '', lang: 'en', mode: 'eco',
+    onPhase: phase => { if (phase === 'recording') recorder.stop(); },
+    onMeter() {}, onEnd() {}, onResult: result.resolve,
+    onError: message => result.reject(new Error(message)),
+  });
+  assert.deepEqual(await result.promise, { text: 'valid text', audioMs: undefined, wordEndMs: undefined, gain: undefined });
+});
+
+test('pending start can be cancelled and a busy status read cannot block stop', async t => {
+  await sandbox(t);
+  const entry = entryFor('zh-Hans')!;
+  await mkdir(modelsDir(), { recursive: true });
+  await writeFile(installedPath(entry), '');
+  await truncate(installedPath(entry), entry.size);
+  const config: Config = { lang: entry.code, mode: 'balanced' };
+
+  type Context = ExtensionCommandContext;
+  let command!: (args: string, ctx: Context) => Promise<void>;
+  let toggle!: (ctx: Context) => Promise<void>;
+  const hooks = new Map<string, () => void>();
+  const pi = {
+    registerCommand: (_: string, { handler }: { handler: typeof command }) => { command = handler; },
+    registerShortcut: (_: string, { handler }: { handler: typeof toggle }) => { toggle = handler; },
+    on: (event: string, handler: () => void) => { hooks.set(event, handler); },
+  } as unknown as ExtensionAPI;
+
+  let input: ((key: string) => unknown) | undefined;
+  let widget: unknown;
+  const ctx = { mode: 'tui', ui: {
+    notify: t.mock.fn(),
+    onTerminalInput: (handler: typeof input) => { input = handler; return () => { input = undefined; }; },
+    setWidget: (_: string, value: unknown) => { widget = value; },
+  } } as unknown as Context;
+
+  const recorder = new Recorder({ executable: process.execPath });
+  let request: Parameters<Recorder['start']>[0] | undefined;
+  t.mock.getter(recorder, 'active', () => request !== undefined);
+  const start = t.mock.method(recorder, 'start', (next: typeof request) => { request = next; });
+  const stop = t.mock.method(recorder, 'stop', () => { request?.onEnd(); request = undefined; });
+  const afterCancelledStart = [
+    () => assert.deepEqual(input?.('\x1b'), { consume: true }),
+    () => toggle(ctx),
+    () => command('toggle', ctx),
+    () => { hooks.get('session_shutdown')!(); hooks.get('session_start')!(); },
+  ];
+
+  let reading = Promise.withResolvers<Config>();
+  register(pi, recorder, () => reading.promise);
+  for (const cancel of afterCancelledStart) {
+    reading = Promise.withResolvers<Config>();
+    const pending = toggle(ctx);
+    assert.ok(input, 'Esc is armed before the config read completes');
+    assert.ok(widget, 'startup is visible while the config read is pending');
+    await cancel();
+    assert.equal(input, undefined);
+    assert.equal(widget, undefined);
+    reading.resolve(config);
+    await pending;
+    assert.equal(start.mock.callCount(), 0, 'a cancelled start cannot later open the microphone');
+  }
+
+  await toggle(ctx);
+  assert.equal(start.mock.callCount(), 1);
+  assert.ok(input, 'the recorder keeps the Esc handler after startup');
+  reading = Promise.withResolvers<Config>();
+  const status = command('status', ctx);
+  await toggle(ctx);
+  assert.equal(stop.mock.callCount(), 1, 'stop bypasses an in-flight status read');
+  assert.equal(input, undefined);
+  reading.resolve(config);
+  await status;
+});
+
 // A Node child simulates the runner, including on Windows. No device is opened.
 const fakeRunner = `const send = (event, text) => console.log(JSON.stringify({ event, text, meter: true,
-  ms: 500, peak: 0.1, audioMs: 12500, wordEndMs: 3200, gain: 32 }));
+  ms: 500, peak: 0.1, audioMs: 12500, wordEndMs: 3200, gain: recordings === 2 ? 'invalid' : 32 }));
+let recordings = 0;
 let polls = 0;
 let pending = false;
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const { cmd } = JSON.parse(line);
   if (cmd === 'start') {
+    recordings++;
     polls = 0;
     send('preview', '过期预览');
     send('recording');
@@ -220,7 +308,9 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     await command.handler('status', ctx);
     assert.match(notices.at(-1)!, /Recognition language: 繁體中文 \(zh-Hant\)/);
     assert.match(notices.at(-1)!, /captured 12\.5 s · last word at 3\.2 s.*gain 32\.0×/);
-    assert.equal(await dictate(), first, 'balanced reuses the runner');
+    assert.equal(await dictate(), first, 'balanced reuses the runner and keeps a valid result with invalid gain');
+    assert.match(notices.at(-1)!, /captured 12\.5 s · last word at 3\.2 s/);
+    assert.doesNotMatch(notices.at(-1)!, /gain/);
     assert.equal(editor, '原文' + first + first);
     const beforeCancel = firstPreview();
     await record();

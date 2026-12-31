@@ -11,13 +11,11 @@ type Phase = 'loading' | 'recording' | 'transcribing';
 type Meter = { ms: number; peak: number };
 type Poll = { sentAt: number; preview?: string };
 type Result = { text: string; audioMs?: number; wordEndMs?: number; gain?: number };
-type RunnerEvent =
-  | { event: 'ready' }
-  | { event: 'error'; message: string }
-  | { event: 'recording'; meter?: boolean }
-  | ({ event: 'meter' } & Meter)
-  | { event: 'preview'; text: string }
-  | ({ event: 'result' } & Result);
+
+const MAX_AUDIO_MS = 120_000;
+function boundedNumber(value: unknown, min = 0, max = Infinity): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max ? value : undefined;
+}
 
 type Request = {
   modelPath: string;
@@ -69,6 +67,7 @@ export class Recorder {
     const job: Job = { request, phase: 'loading' };
     this.job = job;
     this.enter(job, 'loading', 30_000, () => this.fail('Timed out while loading the model or starting the microphone.'));
+    if (this.job !== job) return;
     if (this.child) this.send('start');
     else this.launch(this.command, request);
   }
@@ -109,11 +108,15 @@ export class Recorder {
   }
 
   private receive(job: Job, line: string) {
-    let event: RunnerEvent;
-    try { event = JSON.parse(line); }
+    let parsed: unknown;
+    try { parsed = JSON.parse(line); }
     catch { return this.fail('Speech runner returned invalid data.'); }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return this.fail('Speech runner returned invalid data.');
+    }
+    const event = parsed as Record<string, unknown>;
     const { phase, poll, request } = job;
-    switch (event?.event) {
+    switch (event.event) {
       case 'error':
         return this.fail(runnerError(typeof event.message === 'string' ? event.message : undefined));
       case 'ready':
@@ -122,18 +125,19 @@ export class Recorder {
       case 'recording':
         if (phase !== 'loading') break;
         this.enter(job, 'recording', 119_000, () => this.stop());
-        if (event.meter) this.pollTimer = setInterval(() => this.poll(job), 500).unref();
+        if (event.meter === true) this.pollTimer = setInterval(() => this.poll(job), 500).unref();
         return;
       case 'preview':
         if (phase === 'recording' && poll && typeof event.text === 'string') poll.preview = event.text;
         return;
-      case 'meter':
+      case 'meter': {
         if (phase !== 'recording' || !poll) return;
         job.poll = undefined;
-        if (Number.isFinite(event.ms) && Number.isFinite(event.peak)) {
-          request.onMeter({ ms: event.ms, peak: event.peak, ...poll });
-        }
+        const ms = boundedNumber(event.ms, 0, MAX_AUDIO_MS);
+        const peak = boundedNumber(event.peak);
+        if (ms !== undefined && peak !== undefined) request.onMeter({ ms, peak, ...poll });
         return;
+      }
       case 'result':
         if (phase !== 'transcribing' || typeof event.text !== 'string') break;
         if (request.mode === 'eco') this.cancel();
@@ -141,7 +145,13 @@ export class Recorder {
           this.finish();
           if (request.mode === 'balanced') this.schedule(60_000, () => this.cancel());
         }
-        return request.onResult(event);
+        // Optional diagnostics are not grounds to discard a valid transcript.
+        return request.onResult({
+          text: event.text,
+          audioMs: boundedNumber(event.audioMs, 0, MAX_AUDIO_MS),
+          wordEndMs: boundedNumber(event.wordEndMs, 0, MAX_AUDIO_MS),
+          gain: boundedNumber(event.gain, 1, 32),
+        });
     }
     this.fail('Unexpected speech runner event.');
   }
