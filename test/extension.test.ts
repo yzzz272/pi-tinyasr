@@ -320,6 +320,8 @@ test('pending start can be cancelled and a busy status read cannot block stop', 
     const pending = toggle(ctx);
     assert.ok(input, 'Esc is armed before the config read completes');
     assert.ok(widget, 'startup is visible while the config read is pending');
+    assert.deepEqual(input?.('\r'), { consume: true }, 'Enter cannot submit during startup');
+    assert.equal(stop.mock.callCount(), 0, 'Enter does not stop before recording starts');
     await cancel();
     assert.equal(input, undefined);
     assert.equal(widget, undefined);
@@ -522,10 +524,19 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
       assert.ok(renderWidget!(width).every(line => visibleWidth(line) <= width));
     }
     assert.equal(editor, '原文', 'preview never changes the editor');
-    await shortcut.handler(ctx);
+    assert.equal(input?.('\x1b[13;2u'), undefined, 'Shift+Enter retains its normal meaning');
+    assert.equal(input?.('\x1b[200~line\n\x1b[201~'), undefined, 'pasted newlines are not stop commands');
+    assert.deepEqual(input?.('\x1b[13;1:3u'), { consume: true });
+    assert.deepEqual(input?.('\x1b[13;1:2u'), { consume: true });
+    assert.ok(widget?.[0].includes('Recording'), 'release and repeat events do not stop capture');
+    assert.deepEqual(input?.('\r'), { consume: true }, 'Enter stops instead of being sent to the editor');
+    assert.equal(widget?.[0], 'Stopping…');
+    assert.deepEqual(input?.('\r'), { consume: true }, 'another Enter cannot submit while stopping');
+    assert.equal(editor, '原文');
     const first = await result.promise;
     assert.match(first, /^你好\d+$/);
     assert.equal(widget, undefined);
+    assert.equal(input, undefined, 'Enter returns to the editor after transcription');
     const stopping = frames.findIndex(lines => lines[0] === 'Stopping…');
     assert.ok(stopping >= 0);
     assert.ok(frames.findIndex(lines => lines[0] === 'Transcribing…') > stopping);
@@ -548,6 +559,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
 
     await record();
     await shortcut.handler(ctx); // Esc can also discard an in-flight final result.
+    assert.equal(widget?.[0], 'Stopping…', 'Ctrl+Alt+V still stops recording');
     assert.deepEqual(pressEscape(), { consume: true });
     assert.equal(widget, undefined);
     assert.equal(editor, `原文${first}${first}`);

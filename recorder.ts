@@ -62,6 +62,7 @@ export class Recorder {
   get supported() { return !!this.command; }
   get executable() { return this.command?.executable; }
   get active() { return !!this.job; }
+  get recording() { return this.job?.phase === 'recording'; }
   get loaded() { return !!this.child; }
 
   start(request: Request) {
