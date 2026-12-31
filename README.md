@@ -20,13 +20,13 @@ To update a Git install, run `pi update git:github.com/yzzz272/pi-tinyasr@dist`,
 
 ## Usage
 
-The current source uses `/tinyasr` and an English interface. The language picker shows native names such as English, 简体中文, and 繁體中文. The published `v0.1.0` and current `dist` builds still use `/asr` and Chinese interface labels.
+Starting with `v0.1.1`, use `/tinyasr`. The interface is in English and the language picker uses native names such as English, 简体中文, and 繁體中文. Version `v0.1.0` used `/asr`.
 
 1. Open `/tinyasr`, choose **Recognition language**, and download its model.
 2. Press `Ctrl+Alt+V` and speak when **Recording** appears. Press it again to insert the final transcript.
 3. Press `Esc` while recording or transcribing to cancel without changing your draft.
 
-If your terminal does not pass through the shortcut, use `/tinyasr toggle`. Run `/tinyasr status` to see where models are stored and review the last recording.
+If your terminal does not pass through the shortcut, use `/tinyasr toggle`. Run `/tinyasr status` to see where models are stored and review the last recording. Use `/tinyasr doctor` to check the runner or recover a damaged configuration or model.
 
 ## Models and privacy
 

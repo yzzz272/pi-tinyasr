@@ -1,17 +1,24 @@
+import { constants } from 'node:fs';
+import { access, stat } from 'node:fs/promises';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { catalog } from './catalog.ts';
 import {
+  backupAndResetConfig,
   baseDir,
+  checkModel,
   downloadModel,
   entryFor,
   installed,
   installedPacks,
   installedPath,
+  InvalidConfigError,
   loadConfig,
   MODES,
+  recoveryArtifacts,
   removeModel,
-  saveConfig,
+  selectModel,
   sharers,
+  updateConfig,
   type Config,
   type Entry,
   type Mode,
@@ -52,7 +59,7 @@ function showRecording(ctx: ExtensionContext, status: string, draft = '') {
       const space = width - visibleWidth(prefix);
       if (!draft || space <= 0) return lines;
       const columns = visibleWidth(draft);
-      const tail = columns <= space ? draft : '…' + sliceByColumn(draft, columns - space + 1, space - 1, true);
+      const tail = columns <= space ? draft : `…${sliceByColumn(draft, columns - space + 1, space - 1, true)}`;
       return [...lines, prefix + tail];
     },
   }));
@@ -121,8 +128,10 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
         if (phase === 'recording') {
           started = performance.now();
           showRecording(ctx, `● Recording · ${entry.name} · ${stopHint}`);
-        } else if (phase === 'transcribing') {
+        } else if (phase === 'stopping') {
           elapsedMs = performance.now() - started;
+          showRecording(ctx, 'Stopping…');
+        } else if (phase === 'transcribing') {
           showRecording(ctx, 'Transcribing…');
         } else {
           showRecording(ctx, 'Starting voice input…');
@@ -137,7 +146,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
         showRecording(ctx, `● Recording ${seconds(ms)}  ${level}  ${hint}`, draft);
       },
       onEnd: clearRecording,
-      onError: message => ctx.ui.notify(message, 'error'),
+      onError: message => ctx.ui.notify(`${message}\nRun /${commandName} doctor to check the runner and model.`, 'error'),
       onResult({ text, audioMs, wordEndMs, gain }) {
         const finalText = text.trim();
         if (audioMs !== undefined && wordEndMs !== undefined) {
@@ -152,13 +161,12 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
     });
   }
 
-  async function activateLanguage(ctx: ExtensionContext, config: Config, entry: Entry): Promise<void> {
-    if (config.lang === entry.code) {
+  async function activateLanguage(ctx: ExtensionContext, entry: Entry, signal?: AbortSignal): Promise<void> {
+    if (!await selectModel(entry, signal)) {
       ctx.ui.notify(`${entry.name} is already selected.`, 'info');
       return;
     }
     recorder.cancel();
-    await saveConfig({ ...config, lang: entry.code });
     ctx.ui.notify(`Recognition language set to ${entry.name}.`, 'info');
   }
 
@@ -176,17 +184,20 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
     const entry = catalog[options.indexOf(pick)];
     if (!entry) return;
 
-    if (await installed(entry)) {
-      await activateLanguage(ctx, config, entry);
-      return;
-    }
+    if (await installed(entry)) return activateLanguage(ctx, entry);
+    await fetchLanguage(ctx, entry);
+  }
 
+  async function fetchLanguage(ctx: ExtensionContext, entry: Entry, repair = false): Promise<void> {
     const megabytes = (entry.size / 1e6).toFixed(1);
     const confirmed = await ctx.ui.confirm(
-      `Download ${entry.name} model`,
-      `Save a ${megabytes} MB download to ${installedPath(entry)}?`,
+      `${repair ? 'Repair' : 'Download'} ${entry.name} model`,
+      repair
+        ? `Download ${megabytes} MB and replace ${entry.file} only after verification?`
+        : `Save a ${megabytes} MB download to ${installedPath(entry)}?`,
     );
-    if (!confirmed) return;
+    if (!confirmed || shutdown) return;
+    if (repair) recorder.cancel();
 
     const controller = new AbortController();
     download = controller;
@@ -196,7 +207,10 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
       const progress = (percent: number) => ctx.ui.setStatus('asr', `Downloading ${entry.name}: ${percent}% · Esc cancel`);
       progress(0);
       await downloadModel(entry, progress, signal);
-      if (!signal.aborted) await activateLanguage(ctx, config, entry);
+      if (!signal.aborted) {
+        if (repair) ctx.ui.notify(`${entry.name} model repaired.`, 'info');
+        else await activateLanguage(ctx, entry, signal);
+      }
     } catch (err) {
       if (!controller.signal.aborted) throw err;
     } finally {
@@ -206,19 +220,18 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
     }
   }
 
-  async function chooseMode(ctx: ExtensionContext, config: Config): Promise<void> {
+  async function chooseMode(ctx: ExtensionContext): Promise<void> {
     const options = MODES.map(mode => modeLabels[mode]);
     const pick = await ctx.ui.select('Recognition mode', options);
     if (pick === undefined) return;
     const mode = MODES[options.indexOf(pick)];
     if (!mode) return;
+    await updateConfig({ mode });
     recorder.cancel();
-    await saveConfig({ ...config, mode });
     ctx.ui.notify(`Mode: ${modeLabels[mode]}`, 'info');
   }
 
   async function removeLanguage(ctx: ExtensionContext): Promise<void> {
-    const config = await readConfig();
     const packs = await installedPacks();
     const local = catalog.filter(entry => packs.has(entry.file));
     if (!local.length) {
@@ -239,7 +252,6 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
 
     recorder.cancel();
     await removeModel(entry);
-    if (entryFor(config.lang)?.file === entry.file) await saveConfig({ ...config, lang: '' });
     ctx.ui.notify(`Deleted ${entry.file}.`, 'info');
   }
 
@@ -247,16 +259,60 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
     const config = await readConfig();
     const entry = entryFor(config.lang);
     const present = entry ? await installed(entry) : false;
+    const modelState = present ? 'Installed' : 'Not installed';
+    const idleState = recorder.loaded ? 'Idle (model loaded)' : 'Not loaded';
     const lines = [
       `Recognition language: ${entry ? `${entry.name} (${entry.code})` : 'Not selected'}`,
-      `Model: ${entry ? (present ? 'Installed' : 'Not installed') : '—'}`,
+      `Model: ${entry ? modelState : '—'}`,
       `Mode: ${modeLabels[config.mode]}`,
-      `Recorder: ${recorder.active ? 'Active' : recorder.loaded ? 'Idle (model loaded)' : 'Not loaded'}`,
+      `Recorder: ${recorder.active ? 'Active' : idleState}`,
       ...(lastSummary ? [lastSummary] : []),
       `Shortcut: Ctrl+Alt+V`,
       `Data directory: ${baseDir()}`,
     ];
     ctx.ui.notify(lines.join('\n'), 'info');
+  }
+
+  async function doctor(ctx: ExtensionContext): Promise<void> {
+    if (recorder.active) return ctx.ui.notify('Stop voice input or press Esc to cancel first.', 'warning');
+    const artifacts = await recoveryArtifacts();
+    if (artifacts.length) {
+      ctx.ui.notify(`Lock or temporary files found (possibly in use by another Pi):\n${artifacts.join('\n')}\nNothing was removed.`, 'warning');
+    }
+    let config: Config;
+    try {
+      config = await readConfig();
+    } catch (err) {
+      if (!(err instanceof InvalidConfigError)) throw err;
+      const reset = await ctx.ui.confirm(
+        'Reset invalid TinyASR configuration?',
+        'Keep a backup and reset TinyASR settings? Downloaded models will be kept.',
+      );
+      if (!reset || shutdown) return;
+      const backup = await backupAndResetConfig();
+      if (backup) recorder.cancel();
+      ctx.ui.notify(backup ? `Settings reset. Backup: ${backup}` : 'Settings are already readable.', 'info');
+      return;
+    }
+
+    const executable = recorder.executable;
+    if (executable) {
+      try {
+        if (!(await stat(executable)).isFile()) throw new Error('Not a regular file.');
+        await access(executable, constants.X_OK);
+        ctx.ui.notify('Runner file is accessible.', 'info');
+      } catch {
+        ctx.ui.notify(`Runner file is missing or cannot be executed: ${executable}`, 'warning');
+      }
+    } else {
+      ctx.ui.notify('This platform has no bundled runner.', 'warning');
+    }
+    const entry = entryFor(config.lang);
+    if (!entry) return ctx.ui.notify('No recognition language selected.', 'info');
+    const status = await checkModel(entry);
+    if (status === 'valid') return ctx.ui.notify(`${entry.name} model passed SHA-256 verification.`, 'info');
+    ctx.ui.notify(status === 'missing' ? `${entry.name} model is missing.` : `${entry.name} model failed verification.`, 'warning');
+    await fetchLanguage(ctx, entry, true);
   }
 
   async function openMenu(ctx: ExtensionContext): Promise<void> {
@@ -268,6 +324,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
         `Recognition language: ${entry ? entry.name : 'Not selected'}`,
         `Mode: ${modeLabels[config.mode]}`,
         'Delete installed model',
+        'Diagnostics and repair',
         'Close',
       ];
       const pick = await ctx.ui.select(`Voice input (/${commandName})`, options);
@@ -279,11 +336,13 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
           await chooseLanguage(ctx, config);
           break;
         case 2:
-          await chooseMode(ctx, config);
+          await chooseMode(ctx);
           break;
         case 3:
           await removeLanguage(ctx);
           break;
+        case 4:
+          return doctor(ctx);
         default:
           return;
       }
@@ -296,7 +355,11 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
     try {
       await action();
     } catch (err) {
-      ctx.ui.notify(err instanceof Error ? err.message : String(err), 'error');
+      if (err instanceof InvalidConfigError) {
+        ctx.ui.notify(`Invalid TinyASR configuration. Run /${commandName} doctor to recover it.`, 'error');
+      } else {
+        ctx.ui.notify(err instanceof Error ? err.message : String(err), 'error');
+      }
     } finally {
       busy = false;
     }
@@ -309,7 +372,8 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
       if (cmd === 'toggle') return toggle(ctx);
       return handle(ctx, async () => {
         if (cmd === 'status') return showStatus(ctx);
-        if (cmd) return ctx.ui.notify(`Usage: /${commandName} [status|toggle]`, 'warning');
+        if (cmd === 'doctor') return doctor(ctx);
+        if (cmd) return ctx.ui.notify(`Usage: /${commandName} [status|toggle|doctor]`, 'warning');
         if (recorder.active) return ctx.ui.notify('Stop voice input or press Esc to cancel first.', 'warning');
         await openMenu(ctx);
       });

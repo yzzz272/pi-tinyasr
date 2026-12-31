@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { randomUUID, createHash } from 'node:crypto';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, rmdir, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test, { type TestContext } from 'node:test';
 import { discoverAndLoadExtensions, type ExtensionAPI, type ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import register from '../index.ts';
 import { Recorder } from '../recorder.ts';
-import { baseDir, downloadModel, entryFor, installedPath, loadConfig, modelsDir, type Config } from '../store.ts';
+import {
+  baseDir, configPath, downloadModel, entryFor, installedPath, loadConfig, modelsDir, removeModel, updateConfig,
+  type Config,
+} from '../store.ts';
 
 async function sandbox(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'asr-fixture-'));
@@ -41,6 +47,133 @@ test('corrupt, oversized and interrupted downloads never replace an installed fi
   await assert.rejects(download(), /interrupted/);
   assert.equal(await readFile(installedPath(entry), 'utf8'), 'old');
   assert.deepEqual(await readdir(modelsDir()), [entry.file]);
+});
+
+test('separate Pi processes merge changes to different settings', { timeout: 10000 }, async t => {
+  const dir = await sandbox(t);
+  const worker = join(dir, 'update.mjs');
+  const store = pathToFileURL(resolve(import.meta.dirname, '../store.ts')).href;
+  await writeFile(worker, `import { updateConfig } from ${JSON.stringify(store)};
+process.on('message', async () => {
+  try { await updateConfig(JSON.parse(process.argv[2])); }
+  catch (err) { console.error(err); process.exitCode = 1; }
+  process.disconnect();
+});
+process.send('ready');`);
+  for (let i = 0; i < 3; i++) {
+    await updateConfig({ lang: '', mode: 'balanced' });
+    const children = [{ lang: 'zh-Hant' }, { mode: 'eco' }].map(update => {
+      const child = spawn(process.execPath, [worker, JSON.stringify(update)], {
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'], windowsHide: true,
+      });
+      t.after(() => { if (child.exitCode === null) child.kill(); });
+      const done = Promise.withResolvers<void>();
+      const ready = Promise.withResolvers<void>();
+      let stderr = '';
+      child.stderr?.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+      child.once('message', () => ready.resolve());
+      child.once('error', error => { ready.reject(error); done.reject(error); });
+      child.once('close', code => {
+        if (code === 0) done.resolve();
+        else {
+          const error = new Error(`Settings worker exited with ${code}: ${stderr}`);
+          ready.reject(error);
+          done.reject(error);
+        }
+      });
+      return { child, ready: ready.promise, done: done.promise };
+    });
+    // Queue both writers on the same lock before letting either read the config.
+    const lock = `${configPath()}.lock`;
+    await mkdir(lock);
+    const completed = Promise.all(children.map(({ done }) => done));
+    try {
+      await Promise.race([Promise.all(children.map(({ ready }) => ready)), completed]);
+      for (const { child } of children) child.send('go');
+    } finally {
+      await rmdir(lock);
+    }
+    await completed;
+    assert.deepEqual(await loadConfig(), { lang: 'zh-Hant', mode: 'eco' });
+  }
+});
+
+test('deleting a model waits for its in-flight download and clears only that selection', async t => {
+  await sandbox(t);
+  const entry = entryFor('zh-Hans')!;
+  const original = { ...entry };
+  const bytes = Buffer.from('model');
+  entry.size = bytes.length;
+  entry.sha256 = createHash('sha256').update(bytes).digest('hex');
+  t.after(() => Object.assign(entry, original));
+  await updateConfig({ lang: 'zh-Hant', mode: 'eco' });
+  const entered = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<Response>();
+  t.mock.method(globalThis, 'fetch', () => { entered.resolve(); return response.promise; });
+  const download = downloadModel(entry, () => {}, AbortSignal.timeout(1000));
+  await entered.promise;
+  const removal = removeModel(entry);
+  response.resolve(new Response(bytes));
+  await Promise.all([download, removal]);
+  assert.deepEqual(await readdir(modelsDir()), []);
+  assert.deepEqual(await loadConfig(), { lang: '', mode: 'eco' });
+});
+
+test('doctor backs up invalid settings and repairs a same-size corrupt model', async t => {
+  await sandbox(t);
+  const entry = entryFor('zh-Hans')!;
+  const original = { ...entry };
+  const good = Buffer.from('model');
+  entry.size = good.length;
+  entry.sha256 = createHash('sha256').update(good).digest('hex');
+  t.after(() => Object.assign(entry, original));
+
+  let command!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+  const pi = {
+    registerCommand: (_: string, { handler }: { handler: typeof command }) => { command = handler; },
+    registerShortcut() {}, on() {},
+  } as unknown as ExtensionAPI;
+  const messages: string[] = [];
+  const decisions = [false, true, false, true];
+  const ctx = { mode: 'tui', ui: {
+    notify: (message: string) => messages.push(message),
+    confirm: async () => { assert.ok(decisions.length); return decisions.shift(); },
+    onTerminalInput: () => () => {},
+    setStatus() {},
+  } } as unknown as ExtensionCommandContext;
+  register(pi, new Recorder({ executable: process.execPath }));
+  await mkdir(modelsDir(), { recursive: true });
+  await writeFile(installedPath(entry), Buffer.alloc(entry.size));
+  const broken = Buffer.from('null\n');
+  await writeFile(configPath(), broken);
+  await writeFile(join(modelsDir(), `${entry.file}.${randomUUID()}.part`), 'untouched');
+  await command('status', ctx);
+  assert.match(messages.at(-1)!, /Run \/tinyasr doctor/);
+  await command('doctor', ctx); // Decline reset.
+  assert.deepEqual(await readFile(configPath()), broken);
+  await command('doctor', ctx);
+  assert.match(messages.at(-1)!, /Settings reset/);
+  const backup = (await readdir(baseDir())).find(file => file.startsWith('config.json.invalid-'));
+  assert.ok(backup);
+  assert.deepEqual(await readFile(join(baseDir(), backup)), broken);
+  assert.deepEqual(await loadConfig(), { lang: '', mode: 'balanced' });
+  const oldModel = await readFile(installedPath(entry));
+  assert.deepEqual(oldModel, Buffer.alloc(entry.size), 'reset preserves downloaded files');
+
+  await updateConfig({ lang: entry.code });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(good));
+  await command('doctor', ctx); // Decline repair.
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(await readFile(installedPath(entry)), oldModel);
+  await command('doctor', ctx);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(await readFile(installedPath(entry)), good);
+  assert.equal((await loadConfig()).lang, entry.code);
+  await command('doctor', ctx);
+  assert.match(messages.at(-1)!, /passed SHA-256 verification/);
+  assert.equal(fetch.mock.callCount(), 1, 'healthy models are not downloaded again');
+  assert.ok((await readdir(modelsDir())).some(file => file.endsWith('.part')), 'doctor does not delete possible active downloads');
+  assert.equal(decisions.length, 0);
 });
 
 test('legacy runner diagnostics are reported in English', { timeout: 5000 }, async t => {
@@ -160,7 +293,7 @@ let recordings = 0;
 let polls = 0;
 let pending = false;
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
-  const { cmd } = JSON.parse(line);
+  const { cmd, ack } = JSON.parse(line);
   if (cmd === 'start') {
     recordings++;
     polls = 0;
@@ -180,6 +313,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     }
   }
   if (cmd === 'stop') {
+    send('preview', '过期预览');
+    if (ack) send('stopped');
     send('preview', '过期预览');
     send('meter');
     send('result', '你好' + process.pid);
@@ -215,7 +350,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
   const confirmations: string[] = [];
   const notices: string[] = [];
   let input: ((key: string) => unknown) | undefined;
-  const escape = () => input?.('\x1b');
+  const pressEscape = () => input?.('\x1b');
   let editor = '原文';
   let recording = Promise.withResolvers<void>();
   let widget: string[] | undefined;
@@ -240,6 +375,10 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
       if (!key) return;
       const option = choices.find(s => s.includes(key));
       assert.ok(option, key);
+      if (title === 'Recognition mode') {
+        // A separate instance changed language while this menu was open.
+        await updateConfig({ lang: 'zh-Hans' });
+      }
       return option;
     },
     confirm: async (_title: string, msg: string) => { confirmations.push(msg); return true; },
@@ -258,7 +397,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
   const shutdown = async () => { for (const handler of ext.handlers.get('session_shutdown')!) await handler({ reason: 'quit' }, ctx); };
   try {
     await command.handler('unknown', ctx);
-    assert.equal(notices.pop(), 'Usage: /tinyasr [status|toggle]');
+    assert.equal(notices.pop(), 'Usage: /tinyasr [status|toggle|doctor]');
     await shortcut.handler(ctx);
     assert.match(notices.pop()!, /Use \/tinyasr /);
     const entry = entryFor('zh-Hans')!;
@@ -302,7 +441,9 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     const first = await result.promise;
     assert.match(first, /^你好\d+$/);
     assert.equal(widget, undefined);
-    assert.ok(frames.some(lines => lines.length === 1 && lines[0] === 'Transcribing…'));
+    const stopping = frames.findIndex(lines => lines[0] === 'Stopping…');
+    assert.ok(stopping >= 0);
+    assert.ok(frames.findIndex(lines => lines[0] === 'Transcribing…') > stopping);
     assert.ok(!frames.flat().some(line => line.includes('过期预览')));
     assert.match(notices.at(-1)!, /No words were recognized near the end/);
     await command.handler('status', ctx);
@@ -311,24 +452,24 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     assert.equal(await dictate(), first, 'balanced reuses the runner and keeps a valid result with invalid gain');
     assert.match(notices.at(-1)!, /captured 12\.5 s · last word at 3\.2 s/);
     assert.doesNotMatch(notices.at(-1)!, /gain/);
-    assert.equal(editor, '原文' + first + first);
+    assert.equal(editor, `原文${first}${first}`);
     const beforeCancel = firstPreview();
     await record();
     await beforeCancel;
-    assert.deepEqual(escape(), { consume: true });
+    assert.deepEqual(pressEscape(), { consume: true });
     assert.equal(input, undefined);
     assert.equal(widget, undefined);
-    assert.equal(editor, '原文' + first + first);
+    assert.equal(editor, `原文${first}${first}`);
 
     await record();
     await shortcut.handler(ctx); // Esc can also discard an in-flight final result.
-    assert.deepEqual(escape(), { consume: true });
+    assert.deepEqual(pressEscape(), { consume: true });
     assert.equal(widget, undefined);
-    assert.equal(editor, '原文' + first + first);
+    assert.equal(editor, `原文${first}${first}`);
 
     picks.push('Mode:', 'Low memory');
     await command.handler('', ctx);
-    assert.equal((await loadConfig()).mode, 'eco');
+    assert.deepEqual(await loadConfig(), { lang: 'zh-Hans', mode: 'eco' });
     assert.notEqual(await dictate(), await dictate(), 'eco restarts between requests');
     picks.push('Delete installed model', 'zh-Hans');
     await command.handler('', ctx);

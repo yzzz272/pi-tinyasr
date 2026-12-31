@@ -34,7 +34,7 @@ impl Recorded {
 
 pub struct Recorder {
     stream: cpal::Stream,
-    capture: Arc<Mutex<Recorded>>,
+    capture: Arc<Mutex<Option<Recorded>>>,
     preview_pos: usize,
 }
 
@@ -50,11 +50,11 @@ impl Recorder {
             return Err("Unsupported microphone sample configuration.".into());
         }
         // Reserve up front so the audio callback doesn't grow the buffer.
-        let capture = Arc::new(Mutex::new(Recorded {
+        let capture = Arc::new(Mutex::new(Some(Recorded {
             samples: Vec::with_capacity(rate as usize * MAX_RECORD_SECS),
             rate,
             error: None,
-        }));
+        })));
         let stream = match supported.sample_format() {
             SampleFormat::F32 => open::<f32>(&device, &cfg, &capture),
             SampleFormat::I16 => open::<i16>(&device, &cfg, &capture),
@@ -71,12 +71,13 @@ impl Recorder {
     }
 
     pub fn rate(&self) -> u32 {
-        self.capture.lock().unwrap().rate
+        self.capture.lock().unwrap().as_ref().unwrap().rate
     }
 
     // Copy only unseen audio. Release the callback lock before doing any inference.
     pub fn poll(&mut self) -> Result<(usize, Vec<f32>), String> {
-        let audio = self.capture.lock().unwrap();
+        let capture = self.capture.lock().unwrap();
+        let audio = capture.as_ref().ok_or("capture stopped")?;
         if let Some(err) = &audio.error {
             return Err(err.clone());
         }
@@ -88,20 +89,18 @@ impl Recorder {
     }
 
     pub fn stop(self) -> Recorded {
+        // Freeze the clip at stop, not after backend teardown. Late callbacks see
+        // None; releasing the lock before drop also lets in-flight callbacks exit.
+        let clip = self.capture.lock().unwrap().take().unwrap();
         drop(self.stream);
-        let mut capture = self.capture.lock().unwrap();
-        Recorded {
-            samples: std::mem::take(&mut capture.samples),
-            rate: capture.rate,
-            error: capture.error.take(),
-        }
+        clip
     }
 }
 
 fn open<T: SizedSample>(
     device: &cpal::Device,
     cfg: &cpal::StreamConfig,
-    capture: &Arc<Mutex<Recorded>>,
+    capture: &Arc<Mutex<Option<Recorded>>>,
 ) -> Result<cpal::Stream, String>
 where
     f32: FromSample<T>,
@@ -112,8 +111,16 @@ where
     device
         .build_input_stream(
             cfg,
-            move |samples: &[T], _| data.lock().unwrap().append(samples, channels),
-            move |err| errors.lock().unwrap().error = Some(err.to_string()),
+            move |samples: &[T], _| {
+                if let Some(capture) = data.lock().unwrap().as_mut() {
+                    capture.append(samples, channels);
+                }
+            },
+            move |err| {
+                if let Some(capture) = errors.lock().unwrap().as_mut() {
+                    capture.error = Some(err.to_string());
+                }
+            },
             None,
         )
         .map_err(|e| e.to_string())

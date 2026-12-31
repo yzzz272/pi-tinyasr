@@ -7,7 +7,7 @@ import type { Mode } from './store.ts';
 const binary = runnerFile();
 const bundledRunner = binary ? { executable: fileURLToPath(new URL(binary, import.meta.url)) } : undefined;
 type RunnerCommand = { executable: string; args?: readonly string[] };
-type Phase = 'loading' | 'recording' | 'transcribing';
+type Phase = 'loading' | 'recording' | 'stopping' | 'transcribing';
 type Meter = { ms: number; peak: number };
 type Poll = { sentAt: number; preview?: string };
 type Result = { text: string; audioMs?: number; wordEndMs?: number; gain?: number };
@@ -58,6 +58,7 @@ export class Recorder {
   }
 
   get supported() { return !!this.command; }
+  get executable() { return this.command?.executable; }
   get active() { return !!this.job; }
   get loaded() { return !!this.child; }
 
@@ -77,7 +78,7 @@ export class Recorder {
     if (job?.phase === 'loading') return this.cancel();
     if (job?.phase !== 'recording') return;
     clearInterval(this.pollTimer);
-    this.enter(job, 'transcribing', 60_000, () => this.fail('Transcription timed out.'));
+    this.enter(job, 'stopping', 60_000, () => this.fail('Timed out while stopping or transcribing.'));
     this.send('stop');
   }
 
@@ -138,8 +139,13 @@ export class Recorder {
         if (ms !== undefined && peak !== undefined) request.onMeter({ ms, peak, ...poll });
         return;
       }
+      case 'stopped':
+        if (phase !== 'stopping') break;
+        this.enter(job, 'transcribing', 60_000, () => this.fail('Transcription timed out.'));
+        return;
       case 'result':
-        if (phase !== 'transcribing' || typeof event.text !== 'string') break;
+        // Older runners send the final result without a capture-closed acknowledgment.
+        if ((phase !== 'stopping' && phase !== 'transcribing') || typeof event.text !== 'string') break;
         if (request.mode === 'eco') this.cancel();
         else {
           this.finish();
@@ -164,7 +170,8 @@ export class Recorder {
   }
 
   private send(cmd: 'start' | 'stop' | 'meter') {
-    this.child?.stdin.write(`${JSON.stringify({ cmd })}\n`);
+    const request = cmd === 'stop' ? { cmd, ack: true } : { cmd };
+    this.child?.stdin.write(`${JSON.stringify(request)}\n`);
   }
 
   private enter(job: Job, phase: Phase, ms: number, expire: () => void) {

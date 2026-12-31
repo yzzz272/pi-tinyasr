@@ -2,7 +2,7 @@
 
 ## 起点
 
-从 [pi-tinyasr 的 `main`](https://github.com/yzzz272/pi-tinyasr/tree/main) 开始，已验证的源码基线是 `d43a16b`。`dist` 和 `v0.1.0` 是分发快照，只有安装所需文件，**没有 Rust 源码和构建脚本**。如果不希望新项目继承原仓库的公开提交元数据，用源码快照新建仓库，而不是继承 Git 历史。
+从 [pi-tinyasr 的 `main`](https://github.com/yzzz272/pi-tinyasr/tree/main) 开始。`dist` 和版本标签是分发快照，只有安装所需文件，**没有 Rust 源码和构建脚本**。如果不希望新项目继承原仓库的公开提交元数据，用源码快照新建仓库，而不是继承 Git 历史。
 
 Pi 版已发布：GitHub Release 和 npm `pi-tinyasr@0.1.0` 均已确认。Apple Silicon macOS 的麦克风已由维护者实测；Windows x64 和 Linux x64 通过原生构建、单元测试和无麦克风烟测，未实测实体麦克风。OpenCode 版尚未实现。新项目应使用独立的插件 ID、包名和发布流程，不覆盖 Pi 版。
 
@@ -17,7 +17,7 @@ Pi 版已发布：GitHub Release 和 npm `pi-tinyasr@0.1.0` 均已确认。Apple
 
 | 文件 | 处理方式 |
 | --- | --- |
-| `runner/src/{main,audio,preview}.rs`、`runner/Cargo.*`、`runner/assets/` | 原样复用 Rust 运行器。CPAL 采集系统默认麦克风，转换成 16 kHz 单声道。`Session` 产出预览，`Transcription` 对完整录音做最终识别。Silero VAD 内嵌。 |
+| `runner/src/{main,audio,capture,preview}.rs`、`runner/Cargo.*`、`runner/assets/` | 原样复用 Rust 运行器。CPAL 采集系统默认麦克风，转换成 16 kHz 单声道。`Session` 产出预览，`Transcription` 对完整录音做最终识别。Silero VAD 内嵌。 |
 | `recorder.ts` | 复用子进程和录音状态机。没有运行时 Pi 依赖；`Mode` 是类型导入。把 UI 字符串、会话归属和宿主生命周期留给新适配层。 |
 | `platform.ts` | 复用二进制查找。macOS arm64：`bin/pi-tinyasr-runner`；Linux x64：`bin/pi-tinyasr-runner-linux-x64`；Windows x64：`bin/pi-tinyasr-runner-win32-x64.exe`。Linux 发布底线是 glibc 2.35+ 和 `libasound.so.2`。 |
 | `catalog.ts`、`store.ts` | 复用目录和下载逻辑。把 `getAgentDir()` 改成注入用户级数据路径，配置独立于 Pi；模型目录可允许用户显式指定，不要默认迁移或删除 Pi 模型。 |
@@ -37,11 +37,12 @@ Pi 版已发布：GitHub Release 和 npm `pi-tinyasr@0.1.0` 均已确认。Apple
 | 启动并加载模型 | `{"event":"ready"}` |
 | `{"cmd":"start"}` | `{"event":"recording","meter":true}` |
 | `{"cmd":"meter"}` | 可选 `{"event":"preview","text":"..."}`，随后 `{"event":"meter","ms":500,"peak":0.1}` |
-| `{"cmd":"stop"}` | `{"event":"result","text":"...","audioMs":1234,"wordEndMs":1000,"gain":1}` |
+| `{"cmd":"stop","ack":true}` | 新运行器先发 `{"event":"stopped"}`，再发 `{"event":"result","text":"...","audioMs":1234,"wordEndMs":1000,"gain":1}`；旧运行器只发 `result` |
 | `{"cmd":"cancel"}` / stdin EOF | 释放设备；前者返回 `{"event":"cancelled"}`，后者退出 |
 
-- 状态机：加载 → 录音 → 最终识别 → 清理。500 ms 轮询，收到 `meter` 才允许再发一次，避免推理慢时积压命令。空 `preview.text` 是撤回；没有 `preview` 事件表示沿用前一条。停止、取消、旧进程退出后，不接受迟到的预览或最终结果。
-- Pi 版取消时终止子进程，而不只发 `cancel`：运行器正在做最终识别时无法立即读 stdin。已有启动 30 秒、录音 119 秒、识别 60 秒超时；Rust 对采集设 120 秒硬上限。默认平衡模式在闲置 60 秒后卸载，另有识别后即退和常驻模式。常驻的是模型，不是麦克风。
+- 状态机：加载 → 录音 → 停止采集 → 最终识别 → 清理。采集线程独立读取输入命令；收到停止请求立即冻结录音，关闭设备后才发 `stopped`。停止后的迟到预览只丢弃，不影响合法的最终结果。兼容不发 `stopped` 的旧运行器。
+- 保持 500 ms 单飞轮询，收到 `meter` 才允许再发一次。空 `preview.text` 表示撤回；没有该事件则沿用上次预览。取消或旧进程退出后不接收迟到的结果。
+- Pi 取消时终止子进程，从而同时中止采音和最终解码。已有启动 30 秒、录音 119 秒、停止/识别 60 秒超时；Rust 对采集设 120 秒硬上限。默认平衡模式在闲置 60 秒后卸载，另有识别后即退和常驻模式。常驻的是模型，不是麦克风。
 - `audioMs` 表示采集长度，`wordEndMs` 是最后识别到的词。不要把两者差异直接判断为采音截断。显示预览前去掉终端控制序列，按显示列宽裁剪中文。
 
 ## OpenCode 接入

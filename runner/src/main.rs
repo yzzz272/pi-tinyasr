@@ -11,6 +11,7 @@
 //! - stdin `{"cmd":"meter"}` -> optional `{"event":"preview","text":"..."}`, then
 //!   `{"event":"meter","ms":500,"peak":0.1}` as the poll acknowledgement
 //! - stdin `{"cmd":"stop"}` -> `{"event":"result","text":"..."}`
+//! - stop with `"ack":true` also emits `{"event":"stopped"}` after closing capture
 //! - stdin `{"cmd":"cancel"}` -> `{"event":"cancelled"}`
 //! - any failure -> `{"event":"error","message":"..."}`; the process stays alive
 //!
@@ -18,17 +19,23 @@
 //! written to disk.
 
 mod audio;
+mod capture;
 mod preview;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::sync_channel,
+};
 
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 use tinyasr::{Files, Models, Transcription};
 
-use audio::{Recorded, Recorder};
+use audio::Recorded;
 use preview::Preview;
 
 /// Silero VAD, gzipped to keep the binary small; inflated once at startup.
@@ -157,60 +164,58 @@ fn read_bounded(reader: impl Read) -> Result<Vec<u8>, String> {
 }
 
 fn serve(models: &Models, lang: &str) -> Result<(), String> {
-    let mut recording = None;
-    for line in std::io::stdin().lock().lines() {
-        let line = line.map_err(|err| format!("stdin: {err}"))?;
-        let command = match command_of(&line) {
-            Ok(command) => command,
-            Err(message) => {
-                emit_error(message);
-                continue;
-            }
-        };
+    let (commands, events) = sync_channel(1);
+    let finalizing = Arc::new(AtomicBool::new(false));
+    let capture_finalizing = finalizing.clone();
+    std::thread::Builder::new()
+        .name("tinyasr-capture".into())
+        .spawn(move || {
+            capture::run(commands, &capture_finalizing, || {
+                emit(json!({"event": "stopped"}))
+            })
+        })
+        .map_err(|err| format!("start capture thread: {err}"))?;
 
-        let reply = match command.as_str() {
-            "start" if recording.is_some() => Err("already recording".into()),
-            "start" => Recorder::start().and_then(|recorder| {
-                let preview = Preview::new(models, lang, recorder.rate())?;
-                recording = Some((recorder, preview));
+    let mut preview = None;
+    for event in events {
+        let reply = match event {
+            capture::Event::Started(rate) => {
+                // Treat preview initialization/inference failures as fatal so an
+                // independent capture lane cannot be left holding the device.
+                preview = Some(Preview::new(models, lang, rate)?);
                 Ok(json!({"event": "recording", "meter": true}))
-            }),
-            "meter" => {
-                let Some((recorder, preview)) = &mut recording else {
+            }
+            capture::Event::Meter(ms, fresh) => {
+                let Some(preview) = &mut preview else {
                     continue;
                 };
-                let reply = poll_recording(recorder, preview);
-                if reply.is_err() {
-                    recording = None;
-                }
+                Ok(poll_recording(ms, fresh, preview)?)
+            }
+            capture::Event::Stopped(clip) => {
+                drop(preview.take());
+                let reply = finish_recording(models, lang, clip);
+                finalizing.store(false, Ordering::Release);
                 reply
             }
-            "stop" => match recording.take() {
-                Some((recorder, preview)) => {
-                    // Free the live decoder before starting the authoritative final pass.
-                    drop(preview);
-                    finish_recording(models, lang, recorder.stop())
-                }
-                None => Err("not recording".into()),
-            },
-            "cancel" => {
-                recording = None;
+            capture::Event::Cancelled => {
+                preview = None;
                 Ok(json!({"event": "cancelled"}))
             }
-            other => Err(format!("unknown command {other:?}")),
+            capture::Event::CaptureFailed(message) => {
+                preview = None;
+                Err(message)
+            }
+            capture::Event::Error(message) => Err(message),
         };
         match reply {
             Ok(value) => emit(value),
             Err(message) => emit_error(message),
         }
     }
-
-    // EOF drops the recorder and releases the device.
     Ok(())
 }
 
-fn poll_recording(recorder: &mut Recorder, preview: &mut Preview<'_>) -> Result<Value, String> {
-    let (ms, fresh) = recorder.poll().map_err(|err| format!("capture: {err}"))?;
+fn poll_recording(ms: usize, fresh: Vec<f32>, preview: &mut Preview<'_>) -> Result<Value, String> {
     let peak = audio::peak(&fresh);
     if let Some(text) = preview
         .push(fresh)
@@ -281,19 +286,6 @@ where
     out.trim().to_string()
 }
 
-fn command_of(line: &str) -> Result<String, String> {
-    let line = line.trim();
-    if line.is_empty() {
-        return Err("empty command".to_string());
-    }
-    let value: Value = serde_json::from_str(line).map_err(|e| format!("bad json: {e}"))?;
-    value
-        .get("cmd")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| "missing \"cmd\"".to_string())
-}
-
 fn emit(value: Value) {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -356,15 +348,6 @@ mod tests {
         );
         assert_eq!(join_words([("a", true), ("b", false), ("c", true)]), "a bc");
         assert_eq!(join_words::<_, &str>([]), "");
-    }
-
-    #[test]
-    fn reads_the_cmd_field_only() {
-        assert_eq!(command_of("{\"cmd\":\"start\"}\n").expect("start"), "start");
-        assert!(command_of("   ").is_err());
-        assert!(command_of("not json").is_err());
-        assert!(command_of("{\"cmd\":1}").is_err());
-        assert!(command_of("{}").is_err());
     }
 
     #[test]

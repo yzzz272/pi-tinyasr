@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { mkdir, open, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { catalog } from './catalog.ts';
 
 export type Entry = (typeof catalog)[number];
@@ -55,21 +57,65 @@ export async function installedPacks(): Promise<Set<string>> {
   return present;
 }
 
+export class InvalidConfigError extends Error {
+  constructor() { super('Invalid TinyASR configuration.'); }
+}
+
+function parseConfig(raw: string): Config {
+  let value: unknown;
+  try { value = JSON.parse(raw); }
+  catch { throw new InvalidConfigError(); }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new InvalidConfigError();
+  const parsed = value as Partial<Config>;
+  const mode = MODES.includes(parsed.mode as Mode) ? (parsed.mode as Mode) : DEFAULT_CONFIG.mode;
+  const lang = typeof parsed.lang === 'string' ? parsed.lang : DEFAULT_CONFIG.lang;
+  return { lang, mode };
+}
+
 export async function loadConfig(): Promise<Config> {
   try {
-    const raw = await readFile(configPath(), 'utf8');
-    const parsed = JSON.parse(raw) as Partial<Config>;
-    const mode = MODES.includes(parsed.mode as Mode) ? (parsed.mode as Mode) : DEFAULT_CONFIG.mode;
-    const lang = typeof parsed.lang === 'string' ? parsed.lang : DEFAULT_CONFIG.lang;
-    return { lang, mode };
+    return parseConfig(await readFile(configPath(), 'utf8'));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { ...DEFAULT_CONFIG };
     throw err;
   }
 }
 
-export async function saveConfig(config: Config): Promise<void> {
+// Never steal a held lock: it may belong to another live Pi process. Time out
+// rather than blocking indefinitely if a process was interrupted while writing.
+async function locked<T>(path: string, action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const deadline = performance.now() + 5000;
+  for (;;) {
+    signal?.throwIfAborted();
+    try {
+      await mkdir(path, { mode: 0o700 });
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      if (performance.now() >= deadline) throw new Error(`TinyASR is busy: ${path}`);
+      await delay(50, undefined, { signal });
+    }
+  }
+  try {
+    signal?.throwIfAborted();
+    return await action();
+  } finally {
+    await rmdir(path);
+  }
+}
+
+async function withConfigLock<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   await mkdir(baseDir(), { recursive: true });
+  return locked(`${configPath()}.lock`, action, signal);
+}
+
+async function withModelLock<T>(entry: Entry, action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!catalog.includes(entry) || !/^[a-z-]+\.tzf\.gz$/.test(entry.file)) throw new Error('Unknown model pack.');
+  await mkdir(modelsDir(), { recursive: true });
+  return locked(`${installedPath(entry)}.lock`, action, signal);
+}
+
+async function saveConfig(config: Config): Promise<void> {
   const target = configPath();
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
@@ -80,18 +126,100 @@ export async function saveConfig(config: Config): Promise<void> {
   }
 }
 
+export async function updateConfig(changes: Partial<Config>, signal?: AbortSignal): Promise<boolean> {
+  return withConfigLock(async () => {
+    const current = await loadConfig();
+    signal?.throwIfAborted();
+    const next = { lang: changes.lang ?? current.lang, mode: changes.mode ?? current.mode };
+    if (next.lang === current.lang && next.mode === current.mode) return false;
+    await saveConfig(next);
+    return true;
+  }, signal);
+}
+
+export async function backupAndResetConfig(): Promise<string | undefined> {
+  return withConfigLock(async () => {
+    let broken: Buffer;
+    try { broken = await readFile(configPath()); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw err;
+    }
+    try {
+      parseConfig(broken.toString('utf8'));
+      return undefined; // It is no longer broken; preserve the newer settings.
+    } catch (err) {
+      if (!(err instanceof InvalidConfigError)) throw err;
+    }
+    const backup = `${configPath()}.invalid-${randomUUID()}`;
+    await writeFile(backup, broken, { flag: 'wx', mode: 0o600 });
+    await saveConfig(DEFAULT_CONFIG);
+    return backup;
+  });
+}
+
+async function listDir(path: string): Promise<string[]> {
+  try { return await readdir(path); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
+export async function recoveryArtifacts(): Promise<string[]> {
+  const [base, models] = await Promise.all([listDir(baseDir()), listDir(modelsDir())]);
+  return [
+    ...base.filter(name => /^config\.json(?:\.lock|\.[a-f\d-]{36}\.tmp)$/.test(name)).map(name => join(baseDir(), name)),
+    ...models.filter(name => /^[a-z-]+\.tzf\.gz(?:\.lock|\.[a-f\d-]{36}\.part)$/.test(name)).map(name => join(modelsDir(), name)),
+  ];
+}
+
+export async function selectModel(entry: Entry, signal?: AbortSignal): Promise<boolean> {
+  return withModelLock(entry, async () => {
+    if (!await installed(entry)) throw new Error('This model is no longer installed. Select it again to download it.');
+    return updateConfig({ lang: entry.code }, signal);
+  }, signal);
+}
+
+export async function checkModel(entry: Entry): Promise<'valid' | 'missing' | 'corrupt'> {
+  return withModelLock(entry, async () => {
+    const path = installedPath(entry);
+    try {
+      const info = await stat(path);
+      if (!info.isFile() || info.size !== entry.size) return 'corrupt';
+      const hash = createHash('sha256');
+      let bytes = 0;
+      for await (const chunk of createReadStream(path)) {
+        bytes += chunk.length;
+        if (bytes > entry.size) return 'corrupt';
+        hash.update(chunk);
+      }
+      return bytes === entry.size && hash.digest('hex') === entry.sha256 ? 'valid' : 'corrupt';
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'missing';
+      throw err;
+    }
+  });
+}
+
 export async function downloadModel(
   entry: Entry,
   onProgress: (percent: number) => void,
   signal: AbortSignal,
 ): Promise<void> {
-  // Only the bundled catalog selects a pack. Neither config nor user input supplies a URL.
-  if (!catalog.includes(entry) || !/^[a-z-]+\.tzf\.gz$/.test(entry.file)) throw new Error('Unknown model pack.');
+  return withModelLock(entry, () => fetchModel(entry, onProgress, signal), signal);
+}
+
+async function fetchModel(
+  entry: Entry,
+  onProgress: (percent: number) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  // withModelLock only accepts entries from the bundled catalog.
   const url = new URL(entry.url);
   if (url.origin !== 'https://huggingface.co' ||
       !/^\/TelegramMessenger\/TinyASR\/resolve\/[a-f0-9]{40}\/models\/[a-z-]+\.tzf\.gz$/.test(url.pathname) ||
       !url.pathname.endsWith(`/${entry.file}`)) throw new Error('Invalid model download URL.');
-  await mkdir(modelsDir(), { recursive: true });
   const target = installedPath(entry);
   const temporary = `${target}.${randomUUID()}.part`;
   const response = await fetch(`https://huggingface.co${url.pathname}`, { signal });
@@ -129,5 +257,10 @@ export async function downloadModel(
 }
 
 export async function removeModel(entry: Entry): Promise<void> {
-  await rm(installedPath(entry), { force: true });
+  // When touching both, take the model lock before the config lock.
+  await withModelLock(entry, () => withConfigLock(async () => {
+    const config = await loadConfig();
+    await rm(installedPath(entry), { force: true });
+    if (entryFor(config.lang)?.file === entry.file) await saveConfig({ ...config, lang: '' });
+  }));
 }

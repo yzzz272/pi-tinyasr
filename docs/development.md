@@ -46,6 +46,8 @@ TINYASR_SMOKE_MODEL=/path/to/zh.tzf.gz TINYASR_SMOKE_PCM=/path/to/test.pcm \
 - 音量条没有变化：检查系统默认输入。macOS 和 Windows 还需允许终端访问麦克风；Linux 需要可用的 ALSA 默认输入和 `libasound.so.2`（glibc 2.35+）。Apple Silicon 请使用原生 arm64 Node.js。
 - 录音尾段没有文字：在 `/tinyasr status` 比较 `elapsed`（计时）、`captured`（采集）和 `last word at`（末词时间）。采集时长接近计时、但末词明显更早，通常是尾段未识别，不是录音提前停止。单次录音最长 119 秒。
 - 想减少空闲内存：运行器默认闲置 60 秒后退出。在 `/tinyasr` 中可改为识别后立即退出或常驻。三个模式都会在停止录音后释放麦克风。
+- 配置或模型损坏：直接运行 `/tinyasr doctor`。确认后才会备份无效配置并重置设置，或重新下载并校验当前模型。配置重置不会删除已下载的模型；诊断也不会打开麦克风。
+- 提示 `TinyASR is busy`：其他 Pi 实例可能正在更新配置、下载或删除同一个模型。等操作完成再试。若异常退出遗留 `.lock` 目录，`doctor` 会列出位置，但不会自动删除；仅在确认所有 TinyASR 实例均已退出后，才可用 `rmdir` 移除对应空锁目录。
 
 ## 分发
 
