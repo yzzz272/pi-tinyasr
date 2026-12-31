@@ -26,6 +26,7 @@ import {
   visibleWidth,
 } from '@earendil-works/pi-tui';
 
+const commandName = 'tinyasr';
 const modeLabels: Record<Mode, string> = {
   eco: 'Low memory · unload after transcription',
   balanced: 'Balanced · unload after 60 s idle',
@@ -71,7 +72,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder()): v
     const config = await loadConfig();
     const entry = entryFor(config.lang);
     if (!entry || !await installed(entry)) {
-      ctx.ui.notify('Use /asr to choose a recognition language and download its model first.', 'warning');
+      ctx.ui.notify(`Use /${commandName} to choose a recognition language and download its model first.`, 'warning');
       return;
     }
     if (shutdown) return;
@@ -239,7 +240,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder()): v
         'Delete installed model',
         'Close',
       ];
-      const pick = await ctx.ui.select('Voice input (/asr)', options);
+      const pick = await ctx.ui.select(`Voice input (/${commandName})`, options);
       if (pick === undefined) return;
       switch (options.indexOf(pick)) {
         case 0:
@@ -271,13 +272,13 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder()): v
     }
   }
 
-  pi.registerCommand('asr', {
+  pi.registerCommand(commandName, {
     description: 'Offline voice input: language, model, and mode settings',
     handler: async (args, ctx) => handle(ctx, async () => {
       const cmd = args.trim();
       if (cmd === 'toggle') return toggle(ctx);
       if (cmd === 'status') return showStatus(ctx);
-      if (cmd) return ctx.ui.notify('Usage: /asr [status|toggle]', 'warning');
+      if (cmd) return ctx.ui.notify(`Usage: /${commandName} [status|toggle]`, 'warning');
       if (recorder.active) return ctx.ui.notify('Stop voice input or press Esc to cancel first.', 'warning');
       await openMenu(ctx);
     }),

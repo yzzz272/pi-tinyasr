@@ -119,8 +119,8 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
   `);
   const { extensions, errors } = await discoverAndLoadExtensions([fixture], dir, dir);
   assert.deepEqual(errors, []);
-  const ext = extensions.find(item => item.commands.has('asr'))!;
-  const command = ext.commands.get('asr')!;
+  const ext = extensions.find(item => item.commands.has('tinyasr'))!;
+  const command = ext.commands.get('tinyasr')!;
   const shortcut = ext.shortcuts.get('ctrl+alt+v')!;
   const picks: string[] = [];
   const menus = new Map<string, string[]>();
@@ -169,18 +169,21 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
   } } as unknown as ExtensionCommandContext;
   const shutdown = async () => { for (const handler of ext.handlers.get('session_shutdown')!) await handler({ reason: 'quit' }, ctx); };
   try {
+    await command.handler('unknown', ctx);
+    assert.equal(notices.pop(), 'Usage: /tinyasr [status|toggle]');
     await shortcut.handler(ctx);
-    assert.match(notices.pop()!, /asr/);
+    assert.match(notices.pop()!, /Use \/tinyasr /);
     const entry = entryFor('zh-Hans')!;
     await mkdir(modelsDir(), { recursive: true });
     await writeFile(installedPath(entry), '');
     await truncate(installedPath(entry), entry.size);
-    picks.push('Recognition language:', 'zh-Hans', 'Recognition language:', 'zh-Hant');
+    picks.push('Recognition language:', '简体中文', 'Recognition language:', '繁體中文');
     await command.handler('', ctx);
     assert.equal((await loadConfig()).lang, 'zh-Hant');
     assert.equal(confirmations.length, 0);
-    assert.ok(menus.get('Voice input (/asr)')?.includes('Recognition language: Mandarin (Traditional)'));
-    assert.ok(menus.get('Recognition language')?.some(label => label.startsWith('Mandarin (Simplified) (zh-Hans)')));
+    assert.ok(menus.get('Voice input (/tinyasr)')?.includes('Recognition language: 繁體中文'));
+    assert.ok(menus.get('Recognition language')?.some(label => label.startsWith('简体中文 (zh-Hans)')));
+    assert.ok(menus.get('Recognition language')?.some(label => label.startsWith('English (en)')));
 
     const record = async () => {
       recording = Promise.withResolvers<void>();
@@ -190,7 +193,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     };
     const dictate = async () => {
       await record();
-      await shortcut.handler(ctx);
+      await command.handler('toggle', ctx);
       return result.promise;
     };
     const firstPreview = () => nextWidget(([, draft]) => draft === 'Preview: 你号');
@@ -215,7 +218,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     assert.ok(!frames.flat().some(line => line.includes('过期预览')));
     assert.match(notices.at(-1)!, /No words were recognized near the end/);
     await command.handler('status', ctx);
-    assert.match(notices.at(-1)!, /Recognition language: Mandarin \(Traditional\) \(zh-Hant\)/);
+    assert.match(notices.at(-1)!, /Recognition language: 繁體中文 \(zh-Hant\)/);
     assert.match(notices.at(-1)!, /captured 12\.5 s · last word at 3\.2 s.*gain 32\.0×/);
     assert.equal(await dictate(), first, 'balanced reuses the runner');
     assert.equal(editor, '原文' + first + first);
@@ -239,7 +242,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     assert.notEqual(await dictate(), await dictate(), 'eco restarts between requests');
     picks.push('Delete installed model', 'zh-Hans');
     await command.handler('', ctx);
-    assert.match(confirmations[0], /Mandarin \(Traditional\)/);
+    assert.match(confirmations[0], /繁體中文/);
     assert.equal((await loadConfig()).lang, '');
     assert.deepEqual(await readdir(modelsDir()), []);
   } finally {

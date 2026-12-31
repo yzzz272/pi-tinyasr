@@ -42,10 +42,10 @@ TINYASR_SMOKE_MODEL=/path/to/zh.tzf.gz TINYASR_SMOKE_PCM=/path/to/test.pcm \
 
 ## 常见问题
 
-- 没有 `/asr`：确认安装成功，然后在 Pi 的交互式终端里执行 `/reload`。已验证 Pi 1.12.0。
+- 没有 `/tinyasr`：确认加载的是当前源码，然后在 Pi 的交互式终端里执行 `/reload`。`v0.1.0` 使用 `/asr`。已验证 Pi 1.12.0。
 - 音量条没有变化：检查系统默认输入。macOS 和 Windows 还需允许终端访问麦克风；Linux 需要可用的 ALSA 默认输入和 `libasound.so.2`（glibc 2.35+）。Apple Silicon 请使用原生 arm64 Node.js。
-- 录音尾段没有文字：在 `/asr status` 比较 `elapsed`（计时）、`captured`（采集）和 `last word at`（末词时间）。采集时长接近计时、但末词明显更早，通常是尾段未识别，不是录音提前停止。单次录音最长 119 秒。
-- 想减少空闲内存：`/asr` 默认闲置 60 秒后释放运行器，也可设置为立即退出或常驻。三个模式都会在停止录音后释放麦克风。
+- 录音尾段没有文字：在 `/tinyasr status` 比较 `elapsed`（计时）、`captured`（采集）和 `last word at`（末词时间）。采集时长接近计时、但末词明显更早，通常是尾段未识别，不是录音提前停止。单次录音最长 119 秒。
+- 想减少空闲内存：运行器默认闲置 60 秒后退出。在 `/tinyasr` 中可改为识别后立即退出或常驻。三个模式都会在停止录音后释放麦克风。
 
 ## 分发
 

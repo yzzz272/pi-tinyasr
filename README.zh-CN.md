@@ -20,13 +20,13 @@ Apple Silicon Mac 已实测麦克风输入。Windows 和 Linux 构建通过了 C
 
 ## 使用
 
-当前源码的界面使用英文，识别语言仍可独立选择。已发布的 `v0.1.0` 和当前 `dist` 安装包仍显示中文标签。
+当前源码使用 `/tinyasr` 和英文界面。语言选项以各自的文字显示，例如 English、简体中文、繁體中文。已发布的 `v0.1.0` 和当前 `dist` 安装包仍使用 `/asr` 和中文界面。
 
-1. 输入 `/asr`，在 **Recognition language** 中选择识别语言并下载模型。
+1. 输入 `/tinyasr`，在 **Recognition language** 中选择识别语言并下载模型。
 2. 按 `Ctrl+Alt+V`，等 **Recording** 出现后说话。再按一次结束，最终文字会插入草稿。
 3. 录音或识别期间，按 `Esc` 可取消，不改动草稿。
 
-快捷键不可用时，用 `/asr toggle`。模型位置和上次录音摘要见 `/asr status`。
+快捷键不可用时，用 `/tinyasr toggle`。模型位置和上次录音摘要见 `/tinyasr status`。
 
 ## 模型与隐私
 

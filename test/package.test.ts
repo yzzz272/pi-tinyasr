@@ -13,8 +13,9 @@ test("Pi can load the packaged entry without a model or microphone", async t => 
   const root = process.env.TINYASR_TEST_PACKAGE ?? resolve(import.meta.dirname, "..");
   const result = await discoverAndLoadExtensions([root], dir, dir);
   assert.deepEqual(result.errors, []);
-  const ext = result.extensions.find(item => item.commands.has("asr"));
+  const ext = result.extensions.find(item => item.commands.has("tinyasr"));
   assert.ok(ext);
+  assert.deepEqual([...ext.commands.keys()], ["tinyasr"]);
   assert.equal(ext.shortcuts.size, 1);
   assert.ok(ext.handlers.has("session_shutdown"));
 });
@@ -26,6 +27,16 @@ test("selects only native runners that are shipped", () => {
   for (const os of ["darwin", "linux", "win32"]) {
     assert.equal(runnerFile(os, os === "darwin" ? "x64" : "arm64"), undefined);
   }
+});
+
+test("recognition languages use native script and distinguish variants", () => {
+  const names = new Map(catalog.map(({ code, name }) => [code, name]));
+  for (const [code, name] of Object.entries({
+    en: "English", "zh-Hans": "简体中文", "zh-Hant": "繁體中文", ja: "日本語",
+    "ar-Levantine": "العربية الشامية", "ku-Kurmanji": "Kurmancî", "ku-Sorani": "سۆرانی",
+  })) assert.equal(names.get(code), name);
+  assert.notEqual(names.get("sr_latn"), names.get("sr"));
+  assert.notEqual(names.get("ja-Hira"), names.get("ja-Kana"));
 });
 
 test("the catalog has unique codes, pinned downloads and consistent shared packs", () => {
