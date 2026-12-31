@@ -41,24 +41,32 @@ const packs: [string, number, string, string][] = [
   ["vi.tzf.gz", 36794068, "57435cb0ccc03aabd571b15fe550dcb5474f7abc75d4e7f541aaa7d5cf6d25fe", "vi"],
 ];
 
-const labels: Record<string, string> = {
-  "zh-Hans": "普通话（简体）",
-  "zh-Hant": "普通话（繁体）",
-  "ar-Levantine": "阿拉伯语（黎凡特）",
-  "ar-Gulf": "阿拉伯语（海湾）",
-  "sr_latn": "塞尔维亚语（拉丁文）",
-  "no-Bokmål": "书面挪威语",
-  "no-Nynorsk": "新挪威语",
-  "ku-Kurmanji": "库尔德语（库尔曼吉）",
-  "ku-Sorani": "库尔德语（索拉尼）",
-  "uz-Latin-Russian": "乌兹别克语（拉丁文与俄语）",
+// Keep explicit script names and cover TinyASR variants not named by ICU.
+const nativeLabels: Record<string, string> = {
+  "zh-Hans": "简体中文",
+  "zh-Hant": "繁體中文",
+  "yue": "粵語",
+  "ar-Levantine": "العربية الشامية",
+  "ar-Gulf": "العربية الخليجية",
+  "no-Bokmål": "norsk bokmål",
+  "no-Nynorsk": "norsk nynorsk",
+  "ku-Kurmanji": "Kurmancî",
+  "ku-Sorani": "سۆرانی",
+  "uz-Latin-Russian": "o‘zbek (lotin) va rus tili",
 };
 
-const names = new Intl.DisplayNames("zh-Hans", { type: "language" });
+function nativeName(code: string): string {
+  const label = nativeLabels[code];
+  if (label) return label;
+  // Normalize only for Intl; the runner still receives the original model code.
+  const tag = code.replaceAll("_", "-");
+  return new Intl.DisplayNames([tag, "en"], { type: "language", fallback: "none" }).of(tag) ?? code;
+}
+
 export const catalog = packs.flatMap(([file, size, sha256, codes]) =>
   codes.split(" ").map(code => ({
     code, file, size, sha256,
-    name: labels[code] ?? names.of(code) ?? code,
+    name: nativeName(code),
     url: `https://huggingface.co/TelegramMessenger/TinyASR/resolve/${revision}/models/${file}`,
   })),
 );

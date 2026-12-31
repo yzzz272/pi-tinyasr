@@ -7,17 +7,15 @@ import type { Mode } from './store.ts';
 const binary = runnerFile();
 const bundledRunner = binary ? { executable: fileURLToPath(new URL(binary, import.meta.url)) } : undefined;
 type RunnerCommand = { executable: string; args?: readonly string[] };
-type Phase = 'loading' | 'recording' | 'transcribing';
+type Phase = 'loading' | 'recording' | 'stopping' | 'transcribing';
 type Meter = { ms: number; peak: number };
 type Poll = { sentAt: number; preview?: string };
 type Result = { text: string; audioMs?: number; wordEndMs?: number; gain?: number };
-type RunnerEvent =
-  | { event: 'ready' }
-  | { event: 'error'; message: string }
-  | { event: 'recording'; meter?: boolean }
-  | ({ event: 'meter' } & Meter)
-  | { event: 'preview'; text: string }
-  | ({ event: 'result' } & Result);
+
+const MAX_AUDIO_MS = 120_000;
+function boundedNumber(value: unknown, min = 0, max = Infinity): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max ? value : undefined;
+}
 
 type Request = {
   modelPath: string;
@@ -31,6 +29,20 @@ type Request = {
 };
 
 type Job = { request: Request; phase: Phase; poll?: Poll };
+
+// Older bundled runners emit these diagnostics in Chinese.
+function runnerError(message?: string): string {
+  switch (message) {
+    case '未找到麦克风': return 'No microphone found.';
+    case '不支持的麦克风采样配置': return 'Unsupported microphone sample configuration.';
+    case '未采集到声音，请检查麦克风权限': return 'No audio captured. Check microphone permissions.';
+  }
+  const formatPrefix = '不支持的麦克风格式: ';
+  if (message?.startsWith(formatPrefix)) {
+    return `Unsupported microphone sample format: ${message.slice(formatPrefix.length)}`;
+  }
+  return message || 'Speech recognition failed.';
+}
 
 // Reusing a model process does not keep its microphone open.
 export class Recorder {
@@ -46,6 +58,7 @@ export class Recorder {
   }
 
   get supported() { return !!this.command; }
+  get executable() { return this.command?.executable; }
   get active() { return !!this.job; }
   get loaded() { return !!this.child; }
 
@@ -54,7 +67,8 @@ export class Recorder {
     if (this.lang !== request.lang) this.cancel();
     const job: Job = { request, phase: 'loading' };
     this.job = job;
-    this.enter(job, 'loading', 30_000, () => this.fail('模型或麦克风启动超时'));
+    this.enter(job, 'loading', 30_000, () => this.fail('Timed out while loading the model or starting the microphone.'));
+    if (this.job !== job) return;
     if (this.child) this.send('start');
     else this.launch(this.command, request);
   }
@@ -64,7 +78,7 @@ export class Recorder {
     if (job?.phase === 'loading') return this.cancel();
     if (job?.phase !== 'recording') return;
     clearInterval(this.pollTimer);
-    this.enter(job, 'transcribing', 60_000, () => this.fail('识别超时'));
+    this.enter(job, 'stopping', 60_000, () => this.fail('Timed out while stopping or transcribing.'));
     this.send('stop');
   }
 
@@ -82,12 +96,12 @@ export class Recorder {
     this.lang = lang;
     child.stderr.resume();
     const fail = (err: Error) => {
-      if (this.child === child) this.fail(`语音运行器不可用：${err.message}`);
+      if (this.child === child) this.fail(`Could not run the speech runner: ${err.message}`);
     };
     const lines = createInterface({ input: child.stdout });
     for (const source of [child, child.stdin, child.stdout, lines]) source.on('error', fail);
     child.on('close', (code, signal) => {
-      if (this.child === child) this.fail(`语音运行器退出：${signal ?? code}`);
+      if (this.child === child) this.fail(`Speech runner exited: ${signal ?? code}`);
     });
     lines.on('line', line => {
       if (this.child === child && this.job) this.receive(this.job, line);
@@ -95,41 +109,57 @@ export class Recorder {
   }
 
   private receive(job: Job, line: string) {
-    let event: RunnerEvent;
-    try { event = JSON.parse(line); }
-    catch { return this.fail('运行器返回了无效数据'); }
+    let parsed: unknown;
+    try { parsed = JSON.parse(line); }
+    catch { return this.fail('Speech runner returned invalid data.'); }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return this.fail('Speech runner returned invalid data.');
+    }
+    const event = parsed as Record<string, unknown>;
     const { phase, poll, request } = job;
-    switch (event?.event) {
+    switch (event.event) {
       case 'error':
-        return this.fail(String(event.message || '语音识别失败'));
+        return this.fail(runnerError(typeof event.message === 'string' ? event.message : undefined));
       case 'ready':
         if (phase === 'loading') return this.send('start');
         break;
       case 'recording':
         if (phase !== 'loading') break;
         this.enter(job, 'recording', 119_000, () => this.stop());
-        if (event.meter) this.pollTimer = setInterval(() => this.poll(job), 500).unref();
+        if (event.meter === true) this.pollTimer = setInterval(() => this.poll(job), 500).unref();
         return;
       case 'preview':
         if (phase === 'recording' && poll && typeof event.text === 'string') poll.preview = event.text;
         return;
-      case 'meter':
+      case 'meter': {
         if (phase !== 'recording' || !poll) return;
         job.poll = undefined;
-        if (Number.isFinite(event.ms) && Number.isFinite(event.peak)) {
-          request.onMeter({ ms: event.ms, peak: event.peak, ...poll });
-        }
+        const ms = boundedNumber(event.ms, 0, MAX_AUDIO_MS);
+        const peak = boundedNumber(event.peak);
+        if (ms !== undefined && peak !== undefined) request.onMeter({ ms, peak, ...poll });
+        return;
+      }
+      case 'stopped':
+        if (phase !== 'stopping') break;
+        this.enter(job, 'transcribing', 60_000, () => this.fail('Transcription timed out.'));
         return;
       case 'result':
-        if (phase !== 'transcribing' || typeof event.text !== 'string') break;
+        // Older runners send the final result without a capture-closed acknowledgment.
+        if ((phase !== 'stopping' && phase !== 'transcribing') || typeof event.text !== 'string') break;
         if (request.mode === 'eco') this.cancel();
         else {
           this.finish();
           if (request.mode === 'balanced') this.schedule(60_000, () => this.cancel());
         }
-        return request.onResult(event);
+        // Optional diagnostics are not grounds to discard a valid transcript.
+        return request.onResult({
+          text: event.text,
+          audioMs: boundedNumber(event.audioMs, 0, MAX_AUDIO_MS),
+          wordEndMs: boundedNumber(event.wordEndMs, 0, MAX_AUDIO_MS),
+          gain: boundedNumber(event.gain, 1, 32),
+        });
     }
-    this.fail('运行器状态异常');
+    this.fail('Unexpected speech runner event.');
   }
 
   private poll(job: Job) {
@@ -140,7 +170,8 @@ export class Recorder {
   }
 
   private send(cmd: 'start' | 'stop' | 'meter') {
-    this.child?.stdin.write(`${JSON.stringify({ cmd })}\n`);
+    const request = cmd === 'stop' ? { cmd, ack: true } : { cmd };
+    this.child?.stdin.write(`${JSON.stringify(request)}\n`);
   }
 
   private enter(job: Job, phase: Phase, ms: number, expire: () => void) {

@@ -1,6 +1,6 @@
 {
   "name": "pi-tinyasr",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Offline TinyASR voice input for Pi",
   "type": "module",
@@ -24,6 +24,7 @@
   "files": [
     "*.ts",
     "!*.test.ts",
+    "README.zh-CN.md",
     "bin/pi-tinyasr-runner*",
     "licenses/"
   ],
