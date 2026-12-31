@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { catalog } from './catalog.ts';
+import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
+import { catalog, filterLanguages } from './catalog.ts';
 import {
   backupAndResetConfig,
   baseDir,
@@ -50,11 +50,12 @@ function onEscape(ctx: ExtensionContext, cancel: () => void) {
   });
 }
 
-function showRecording(ctx: ExtensionContext, status: string, draft = '') {
-  ctx.ui.setWidget('tinyasr', () => ({
+function showRecording(ctx: ExtensionContext, status: string | ((theme: Theme) => string), draft = '') {
+  ctx.ui.setWidget('tinyasr', (_tui, theme) => ({
     invalidate() {},
     render(width) {
-      const lines = [truncateToWidth(status, width, '…')];
+      const text = typeof status === 'string' ? status : status(theme);
+      const lines = [truncateToWidth(text, width, '…')];
       const prefix = 'Preview: ';
       const space = width - visibleWidth(prefix);
       if (!draft || space <= 0) return lines;
@@ -120,6 +121,18 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
     let started = 0;
     let elapsedMs = 0;
     let draft = '';
+    let details = `${entry.name} · ${stopHint}`;
+    let secondsLeft: number | undefined;
+    const updateRecording = () => {
+      const remaining = secondsLeft;
+      const status = details;
+      showRecording(ctx, theme => {
+        if (remaining === undefined) return `● Recording · ${status}`;
+        const label = `${remaining}s left`;
+        const countdown = remaining <= 15 ? theme.fg('error', label) : label;
+        return `● Recording · ${countdown} · ${status}`;
+      }, draft);
+    };
     recorder.start({
       modelPath: installedPath(entry),
       lang: entry.code,
@@ -127,7 +140,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
       onPhase(phase) {
         if (phase === 'recording') {
           started = performance.now();
-          showRecording(ctx, `● Recording · ${entry.name} · ${stopHint}`);
+          updateRecording();
         } else if (phase === 'stopping') {
           elapsedMs = performance.now() - started;
           showRecording(ctx, 'Stopping…');
@@ -143,7 +156,12 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
         const level = '▰'.repeat(bars) + '▱'.repeat(8 - bars);
         // Recognition happens after the native capture snapshot.
         const hint = sentAt - started - ms > 1800 ? 'Audio capture is lagging. Check your microphone.' : stopHint;
-        showRecording(ctx, `● Recording ${seconds(ms)}  ${level}  ${hint}`, draft);
+        details = `${seconds(ms)}  ${level}  ${hint}`;
+        updateRecording();
+      },
+      onCountdown(remaining) {
+        secondsLeft = remaining;
+        updateRecording();
       },
       onEnd: clearRecording,
       onError: message => ctx.ui.notify(`${message}\nRun /${commandName} doctor to check the runner and model.`, 'error'),
@@ -172,20 +190,38 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
 
   async function chooseLanguage(ctx: ExtensionContext, config: Config): Promise<void> {
     const packs = await installedPacks();
-    const options = catalog.map(entry => {
-      const model = packs.has(entry.file) ? 'Installed' : `${(entry.size / 1e6).toFixed(1)} MB`;
-      const current = config.lang === entry.code ? ' · Current' : '';
-      return `${entry.name} (${entry.code}) · ${model}${current}`;
-    });
-    options.push('Back');
+    const order = (entry: Entry) => packs.has(entry.file) ? Number(entry.code !== config.lang) : 2;
+    const entries = [...catalog].sort((a, b) => order(a) - order(b));
+    const search = 'Search languages…';
+    const showAll = 'Show all languages';
+    let query = '';
+    while (!shutdown) {
+      const visible = filterLanguages(entries, query);
+      const options = visible.map(entry => {
+        const model = packs.has(entry.file) ? 'Installed' : `${(entry.size / 1e6).toFixed(1)} MB`;
+        const current = config.lang === entry.code ? ' · Current' : '';
+        return `${entry.name} (${entry.code}) · ${model}${current}`;
+      });
+      const resultTitle = visible.length ? 'Matching recognition languages' : 'No matching recognition languages';
+      const pick = await ctx.ui.select(query ? resultTitle : 'Recognition language', [
+        search, ...(query ? [showAll] : []), ...options, 'Back',
+      ]);
+      if (pick === undefined || pick === 'Back' || shutdown) return;
+      if (pick === search) {
+        const value = await ctx.ui.input('Search recognition languages', 'Native name, English name, or code');
+        if (value !== undefined) query = value.trim();
+        continue;
+      }
+      if (pick === showAll) {
+        query = '';
+        continue;
+      }
+      const entry = visible[options.indexOf(pick)];
+      if (!entry) return;
 
-    const pick = await ctx.ui.select('Recognition language', options);
-    if (pick === undefined || pick === 'Back') return;
-    const entry = catalog[options.indexOf(pick)];
-    if (!entry) return;
-
-    if (await installed(entry)) return activateLanguage(ctx, entry);
-    await fetchLanguage(ctx, entry);
+      if (await installed(entry)) return activateLanguage(ctx, entry);
+      return fetchLanguage(ctx, entry);
+    }
   }
 
   async function fetchLanguage(ctx: ExtensionContext, entry: Entry, repair = false): Promise<void> {

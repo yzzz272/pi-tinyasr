@@ -70,3 +70,33 @@ export const catalog = packs.flatMap(([file, size, sha256, codes]) =>
     url: `https://huggingface.co/TelegramMessenger/TinyASR/resolve/${revision}/models/${file}`,
   })),
 );
+
+const englishLabels: Record<string, string> = {
+  "zh-Hans": "Simplified Chinese Mandarin",
+  "zh-Hant": "Traditional Chinese Mandarin",
+  "ar-Levantine": "Levantine Arabic",
+  "ar-Gulf": "Gulf Arabic",
+  "no-Bokmål": "Norwegian Bokmål",
+  "no-Nynorsk": "Norwegian Nynorsk",
+  "ku-Kurmanji": "Kurmanji Kurdish",
+  "ku-Sorani": "Sorani Kurdish",
+  "uz-Latin-Russian": "Uzbek Latin and Russian",
+};
+
+export function filterLanguages(entries: typeof catalog, query: string): typeof catalog {
+  const needle = query.trim().normalize("NFC").toLowerCase();
+  if (!needle) return entries;
+  // A known code or base code should not also match unrelated names (ja, pa, etc.).
+  const codeQuery = needle.replaceAll("_", "-");
+  const codeMatches = entries.filter(({ code }) => {
+    const tag = code.replaceAll("_", "-").toLowerCase();
+    return tag === codeQuery || tag.startsWith(`${codeQuery}-`);
+  });
+  if (codeMatches.length) return codeMatches;
+
+  const names = new Intl.DisplayNames("en", { type: "language" });
+  return entries.filter(({ code, name }) => {
+    const english = englishLabels[code] ?? names.of(code.replaceAll("_", "-")) ?? "";
+    return [name, english].some(label => label.normalize("NFC").toLowerCase().includes(needle));
+  });
+}

@@ -13,6 +13,7 @@ type Poll = { sentAt: number; preview?: string };
 type Result = { text: string; audioMs?: number; wordEndMs?: number; gain?: number };
 
 const MAX_AUDIO_MS = 120_000;
+const RECORDING_LIMIT_MS = 119_000;
 function boundedNumber(value: unknown, min = 0, max = Infinity): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max ? value : undefined;
 }
@@ -23,12 +24,13 @@ type Request = {
   mode: Mode;
   onPhase(phase: Phase): void;
   onMeter(meter: Meter & Poll): void;
+  onCountdown?(secondsLeft: number): void;
   onResult(result: Result): void;
   onError(message: string): void;
   onEnd(): void;
 };
 
-type Job = { request: Request; phase: Phase; poll?: Poll };
+type Job = { request: Request; phase: Phase; poll?: Poll; secondsLeft?: number };
 
 // Older bundled runners emit these diagnostics in Chinese.
 function runnerError(message?: string): string {
@@ -123,11 +125,17 @@ export class Recorder {
       case 'ready':
         if (phase === 'loading') return this.send('start');
         break;
-      case 'recording':
+      case 'recording': {
         if (phase !== 'loading') break;
-        this.enter(job, 'recording', 119_000, () => this.stop());
-        if (event.meter === true) this.pollTimer = setInterval(() => this.poll(job), 500).unref();
+        const meter = event.meter === true;
+        const endsAt = performance.now() + RECORDING_LIMIT_MS;
+        this.enter(job, 'recording', RECORDING_LIMIT_MS, () => this.stop());
+        this.tick(job, endsAt, false);
+        if (this.job === job && job.phase === 'recording' && (meter || request.onCountdown)) {
+          this.pollTimer = setInterval(() => this.tick(job, endsAt, meter), 500).unref();
+        }
         return;
+      }
       case 'preview':
         if (phase === 'recording' && poll && typeof event.text === 'string') poll.preview = event.text;
         return;
@@ -162,10 +170,18 @@ export class Recorder {
     this.fail('Unexpected speech runner event.');
   }
 
-  private poll(job: Job) {
+  private tick(job: Job, endsAt: number, meter: boolean) {
+    if (this.job !== job || job.phase !== 'recording') return;
+    const now = performance.now();
+    const secondsLeft = Math.ceil((endsAt - now) / 1000);
+    // Use the auto-stop clock even when the runner is still processing a meter request.
+    if (secondsLeft > 0 && secondsLeft !== job.secondsLeft) {
+      job.secondsLeft = secondsLeft;
+      job.request.onCountdown?.(secondsLeft);
+    }
     // The meter reply acknowledges the poll and delivers any preceding preview.
-    if (job.poll) return;
-    job.poll = { sentAt: performance.now() };
+    if (!meter || job.poll || this.job !== job || job.phase !== 'recording') return;
+    job.poll = { sentAt: now };
     this.send('meter');
   }
 

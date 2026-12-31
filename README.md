@@ -26,6 +26,8 @@ Starting with `v0.1.1`, use `/tinyasr`. The interface is in English and the lang
 2. Press `Ctrl+Alt+V` and speak when **Recording** appears. Press it again to insert the final transcript.
 3. Press `Esc` while recording or transcribing to cancel without changing your draft.
 
+**Search languages…** filters by native name, English name, or code. Installed languages appear first. Recording shows the time remaining until the 119-second auto-stop. The countdown turns red for the last 15 seconds.
+
 If your terminal does not pass through the shortcut, use `/tinyasr toggle`. Run `/tinyasr status` to see where models are stored and review the last recording. Use `/tinyasr doctor` to check the runner or recover a damaged configuration or model.
 
 ## Models and privacy
