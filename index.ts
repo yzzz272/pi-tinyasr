@@ -25,6 +25,8 @@ import {
 } from './store.ts';
 import { Recorder } from './recorder.ts';
 import {
+  isKeyRelease,
+  isKeyRepeat,
   matchesKey,
   replaceControlCharacters,
   sliceByColumn,
@@ -39,13 +41,18 @@ const modeLabels: Record<Mode, string> = {
   balanced: 'Balanced · unload after 60 s idle',
   performance: 'Performance · keep model loaded',
 };
-const stopHint = 'Ctrl+Alt+V stop · Esc cancel';
+const stopHint = 'Enter/Ctrl+Alt+V stop · Esc cancel';
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
-function onEscape(ctx: ExtensionContext, cancel: () => void) {
+function onVoiceKeys(ctx: ExtensionContext, cancel: () => void, stop?: () => void) {
   return ctx.ui.onTerminalInput(data => {
-    if (!matchesKey(data, 'escape')) return;
-    cancel();
+    if (matchesKey(data, 'escape')) {
+      if (!isKeyRelease(data)) cancel();
+    } else if (stop && matchesKey(data, 'enter')) {
+      if (!isKeyRelease(data) && !isKeyRepeat(data)) stop();
+    } else {
+      return;
+    }
     return { consume: true };
   });
 }
@@ -87,9 +94,12 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
     }
     const start = new AbortController();
     pendingStart = start;
-    const unsubscribe = onEscape(ctx, () => {
+    const unsubscribe = onVoiceKeys(ctx, () => {
       if (pendingStart === start) start.abort();
       else recorder.cancel();
+    }, () => {
+      // Consume Enter until this attempt ends, even while loading or transcribing.
+      if (recorder.recording) recorder.stop();
     });
     const clearRecording = () => {
       unsubscribe();
@@ -237,7 +247,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
 
     const controller = new AbortController();
     download = controller;
-    const unsubscribe = onEscape(ctx, () => controller.abort());
+    const unsubscribe = onVoiceKeys(ctx, () => controller.abort());
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5 * 60_000)]);
       const progress = (percent: number) => ctx.ui.setStatus('asr', `Downloading ${entry.name}: ${percent}% · Esc cancel`);
@@ -303,7 +313,7 @@ export default function register(pi: ExtensionAPI, recorder = new Recorder(), re
       `Mode: ${modeLabels[config.mode]}`,
       `Recorder: ${recorder.active ? 'Active' : idleState}`,
       ...(lastSummary ? [lastSummary] : []),
-      `Shortcut: Ctrl+Alt+V`,
+      'Shortcuts: Ctrl+Alt+V (start/stop), Enter (stop), Esc (cancel)',
       `Data directory: ${baseDir()}`,
     ];
     ctx.ui.notify(lines.join('\n'), 'info');
