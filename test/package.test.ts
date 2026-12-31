@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
-import { catalog } from "../catalog.ts";
+import { catalog, filterLanguages } from "../catalog.ts";
 import { runnerFile } from "../platform.ts";
 
 test("Pi can load the packaged entry without a model or microphone", async t => {
@@ -37,6 +37,17 @@ test("recognition languages use native script and distinguish variants", () => {
   })) assert.equal(names.get(code), name);
   assert.notEqual(names.get("sr_latn"), names.get("sr"));
   assert.notEqual(names.get("ja-Hira"), names.get("ja-Kana"));
+});
+
+test("language search uses native names, English names, and model codes", () => {
+  const codes = (query: string) => filterLanguages(catalog, query).map(({ code }) => code);
+  for (const query of [" Japanese ", "JA", "日本語"]) assert.deepEqual(codes(query), ["ja", "ja-Hira", "ja-Kana"]);
+  assert.deepEqual(codes("SR_LATN"), ["sr_latn"]);
+  assert.deepEqual(codes("traditional chinese"), ["zh-Hant"]);
+  assert.deepEqual(codes("简体中文"), ["zh-Hans"]);
+  assert.deepEqual(codes("Kurdish"), ["ku-Kurmanji", "ku-Sorani"]);
+  assert.deepEqual(codes("no such language"), []);
+  assert.equal(filterLanguages(catalog, ""), catalog);
 });
 
 test("the catalog has unique codes, pinned downloads and consistent shared packs", () => {

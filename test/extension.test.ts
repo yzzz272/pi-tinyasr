@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test, { type TestContext } from 'node:test';
-import { discoverAndLoadExtensions, type ExtensionAPI, type ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
+import { discoverAndLoadExtensions, type ExtensionAPI, type ExtensionCommandContext, type Theme } from '@earendil-works/pi-coding-agent';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import register from '../index.ts';
 import { Recorder } from '../recorder.ts';
@@ -221,6 +221,54 @@ send({ event: 'ready' });`;
   assert.deepEqual(await result.promise, { text: 'valid text', audioMs: undefined, wordEndMs: undefined, gain: undefined });
 });
 
+test('countdown is visible immediately and reaches auto-stop even with a pending meter reply', { timeout: 5000 }, async t => {
+  const script = `const send = (event, fields = {}) => console.log(JSON.stringify({ event, ...fields }));
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { cmd } = JSON.parse(line);
+  if (cmd === 'start') send('recording', { meter: true });
+  // Leave meter queries unanswered as if live inference is busy.
+  if (cmd === 'stop') {
+    send('stopped');
+    send('result', { text: 'done' });
+  }
+});
+send('ready');`;
+  const recorder = new Recorder({ executable: process.execPath, args: ['-e', script] });
+  t.after(() => recorder.cancel());
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const advance = (ms: number) => { now += ms; t.mock.timers.tick(ms); };
+  const recording = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<string>();
+  const countdown: number[] = [];
+  recorder.start({
+    modelPath: '', lang: 'en', mode: 'eco',
+    onPhase: phase => { if (phase === 'recording') recording.resolve(); },
+    onCountdown: value => countdown.push(value),
+    onMeter: () => assert.fail('Unexpected meter reply'),
+    onEnd() {},
+    onResult: ({ text }) => finished.resolve(text),
+    onError: message => { const err = new Error(message); recording.reject(err); finished.reject(err); },
+  });
+  await recording.promise;
+  assert.deepEqual(countdown, [119]);
+  advance(500);
+  assert.deepEqual(countdown, [119], 'unchanged seconds do not redraw');
+  advance(500);
+  assert.deepEqual(countdown, [119, 118]);
+  advance(103_000);
+  assert.deepEqual(countdown, [119, 118, 15]);
+  advance(14_500);
+  assert.deepEqual(countdown, [119, 118, 15, 1]);
+  assert.ok(recorder.active, 'still recording before the 119-second deadline');
+  advance(500);
+  assert.equal(await finished.promise, 'done');
+  advance(1000);
+  assert.deepEqual(countdown, [119, 118, 15, 1], 'countdown stops with capture');
+  assert.equal(recorder.active, false);
+});
+
 test('pending start can be cancelled and a busy status read cannot block stop', async t => {
   await sandbox(t);
   const entry = entryFor('zh-Hans')!;
@@ -240,11 +288,17 @@ test('pending start can be cancelled and a busy status read cannot block stop', 
   } as unknown as ExtensionAPI;
 
   let input: ((key: string) => unknown) | undefined;
-  let widget: unknown;
+  let widget: ((tui: undefined, theme: Pick<Theme, 'fg'>) => { render(width: number): readonly string[] }) | undefined;
+  const renderStatus = () => widget!(undefined, {
+    fg(color, text) {
+      assert.equal(color, 'error');
+      return `\x1b[31m${text}\x1b[39m`;
+    },
+  }).render(24)[0];
   const ctx = { mode: 'tui', ui: {
     notify: t.mock.fn(),
     onTerminalInput: (handler: typeof input) => { input = handler; return () => { input = undefined; }; },
-    setWidget: (_: string, value: unknown) => { widget = value; },
+    setWidget: (_: string, value: typeof widget) => { widget = value; },
   } } as unknown as Context;
 
   const recorder = new Recorder({ executable: process.execPath });
@@ -277,10 +331,21 @@ test('pending start can be cancelled and a busy status read cannot block stop', 
   await toggle(ctx);
   assert.equal(start.mock.callCount(), 1);
   assert.ok(input, 'the recorder keeps the Esc handler after startup');
+  request!.onPhase('recording');
+  assert.doesNotMatch(renderStatus(), /left/);
+  request!.onCountdown!(119);
+  assert.match(renderStatus(), /Recording · 119s left/);
+  request!.onCountdown!(16);
+  assert.match(renderStatus(), /Recording · 16s left/);
+  request!.onCountdown!(15);
+  assert.ok(renderStatus().includes('Recording · \x1b[31m15s left\x1b[39m'));
+  request!.onCountdown!(1);
+  assert.ok(renderStatus().includes('Recording · \x1b[31m1s left\x1b[39m'));
   reading = Promise.withResolvers<Config>();
   const status = command('status', ctx);
   await toggle(ctx);
   assert.equal(stop.mock.callCount(), 1, 'stop bypasses an in-flight status read');
+  assert.equal(widget, undefined);
   assert.equal(input, undefined);
   reading.resolve(config);
   await status;
@@ -346,6 +411,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
   const command = ext.commands.get('tinyasr')!;
   const shortcut = ext.shortcuts.get('ctrl+alt+v')!;
   const picks: string[] = [];
+  const searches: string[] = [];
   const menus = new Map<string, string[]>();
   const confirmations: string[] = [];
   const notices: string[] = [];
@@ -381,6 +447,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
       }
       return option;
     },
+    input: async () => searches.shift(),
     confirm: async (_title: string, msg: string) => { confirmations.push(msg); return true; },
     notify: (msg: string) => notices.push(msg),
     setWidget: (_key: string, factory?: () => { render(width: number): string[] }) => {
@@ -400,17 +467,35 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     assert.equal(notices.pop(), 'Usage: /tinyasr [status|toggle|doctor]');
     await shortcut.handler(ctx);
     assert.match(notices.pop()!, /Use \/tinyasr /);
-    const entry = entryFor('zh-Hans')!;
+    const japanese = entryFor('ja')!;
     await mkdir(modelsDir(), { recursive: true });
-    await writeFile(installedPath(entry), '');
-    await truncate(installedPath(entry), entry.size);
-    picks.push('Recognition language:', '简体中文', 'Recognition language:', '繁體中文');
+    for (const entry of [entryFor('zh-Hans')!, japanese]) {
+      await writeFile(installedPath(entry), '');
+      await truncate(installedPath(entry), entry.size);
+    }
+    searches.push('no such language', 'Japanese', 'ja');
+    picks.push(
+      'Recognition language:', 'Search languages…', 'Search languages…', '日本語 (ja)',
+      'Recognition language:', 'Search languages…', 'Show all languages', '简体中文',
+      'Recognition language:', '繁體中文',
+    );
     await command.handler('', ctx);
     assert.equal((await loadConfig()).lang, 'zh-Hant');
     assert.equal(confirmations.length, 0);
+    assert.ok(notices.includes('Recognition language set to 日本語.'));
     assert.ok(menus.get('Voice input (/tinyasr)')?.includes('Recognition language: 繁體中文'));
     assert.ok(menus.get('Recognition language')?.some(label => label.startsWith('简体中文 (zh-Hans)')));
-    assert.ok(menus.get('Recognition language')?.some(label => label.startsWith('English (en)')));
+    const all = menus.get('Recognition language')!;
+    assert.ok(all.some(label => label.startsWith('English (en)')));
+    const installedOptions = all.filter(label => label.includes(' · Installed'));
+    assert.equal(installedOptions.length, 5);
+    assert.deepEqual(all.slice(1, 1 + installedOptions.length), installedOptions);
+    assert.deepEqual(menus.get('No matching recognition languages'), ['Search languages…', 'Show all languages', 'Back']);
+    const matches = menus.get('Matching recognition languages')!;
+    assert.equal(matches.filter(label => label.includes(' · Installed')).length, 3);
+    assert.ok(matches.some(label => label.startsWith('日本語 (ja)')));
+    assert.ok(matches.every(label => !label.includes('(en)')));
+    assert.deepEqual(searches, []);
 
     const record = async () => {
       recording = Promise.withResolvers<void>();
@@ -427,7 +512,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     const firstDraft = firstPreview();
     await record();
     const metered = await firstDraft;
-    assert.match(metered[0], /Recording 0\.5 s.*▰/);
+    assert.match(metered[0], /Recording · \d+s left · 0\.5 s.*▰/);
     assert.equal(metered[1], 'Preview: 你号');
     await nextWidget(([, draft]) => draft === 'Preview: 你好');
     await nextWidget(([line, draft]) => line.includes('Recording') && !draft);
@@ -475,7 +560,7 @@ test('Pi menu, shared model, live preview, final paste, process reuse and Esc', 
     await command.handler('', ctx);
     assert.match(confirmations[0], /繁體中文/);
     assert.equal((await loadConfig()).lang, '');
-    assert.deepEqual(await readdir(modelsDir()), []);
+    assert.deepEqual(await readdir(modelsDir()), [japanese.file]);
   } finally {
     await shutdown();
   }
